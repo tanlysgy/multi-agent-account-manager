@@ -1967,7 +1967,17 @@ impl SessionManager {
         let ok = send_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
         if ok || status_str != "no_composer" || attempt == 31 {
+          let dispatch_pending = send_res
+            .get("dispatchPending")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
           send_res_opt = Some(send_res);
+          if dispatch_pending {
+            // build_group_send_js continues its three browser-side submit attempts
+            // after returning; give the 450ms retry cadence time to settle before
+            // starting the response poll.
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+          }
           break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;

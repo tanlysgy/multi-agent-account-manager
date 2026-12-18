@@ -3873,6 +3873,16 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
     const baselineBlockNorms = baselineBlocks
       .map((bt) => normWs(stripBaselineTail(bt)))
       .filter((s) => s.length >= 8);
+    const baselineAssistantTexts = baselineInfo.els
+      .filter((el) => {
+        const role = ((el.getAttribute('data-message-author-role') || el.getAttribute('data-role') || '') + '').toLowerCase();
+        if (role === 'assistant') return true;
+        return adapterAsst.some((sel) => {
+          try { return el.matches(sel); } catch (_) { return false; }
+        });
+      })
+      .map((el) => normWs(getNodeText(el)))
+      .filter(Boolean);
     const lines = promptText.split('\n').map((l) => l.trim()).filter(Boolean);
     const isFooterLine = (l) => l.includes('不要复述上方方括号标题') || l.includes('不要重复上方协议标签') || l.includes('不要重复以上协议标签');
     const promptNeedle = (lines.length >= 2 && isFooterLine(lines[lines.length - 1]))
@@ -3918,6 +3928,7 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
       baselineMainText,
       baselineMainNorm,
       baselineBlockNorms,
+      baselineLastAssistantNorm: baselineAssistantTexts[baselineAssistantTexts.length - 1] || '',
       baselineLines: new Set(baselineMainText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)),
       baselineMarkerCount,
       baselineNeedleCount,
@@ -3929,6 +3940,7 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
       lastDomMutAt: Date.now(),
       observer: null,
       lastText: '',
+      suspectedOldReply: false,
       lastChangedAt: Date.now(),
     };
     try {
@@ -4076,42 +4088,64 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
       } catch (_) {}
     };
 
+    const composerText = () => (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT')
+      ? String(composer.value || '').trim()
+      : String(composer.innerText || composer.textContent || '').trim();
+    const dispatchConfirmed = () => {
+      if (!composerText()) return true;
+      try {
+        const current = collectBaseline();
+        if (current.texts.length > baselineBlocks.length) return true;
+      } catch (_) {}
+      const bodyText = (document.body && document.body.innerText) || '';
+      const busyCount = (bodyText.match(busyRe) || []).length;
+      if (busyCount > baselineBodyBusyCount) return true;
+      const net = window.__maamNet;
+      return Boolean(net && Array.isArray(net.entries) && net.entries.some((e) =>
+        e && e.id > (jobRec.netStartSeq || 0) && e.method === 'POST'
+      ));
+    };
     let submitClicked = false;
     const trySubmit = (attempt) => {
       try {
-        if (submitClicked) return;
-        if (adapter.preferEnterSubmit && attempt === 0) {
-          submitClicked = true;
-          dispatchEnter();
-          return;
-        }
-        const sendBtn = findSendBtn(attempt >= 4);
-        if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true') {
-          submitClicked = true;
-          composer.focus();
-          sendBtn.click();
-          return;
-        }
-        if ((attempt === 10 || attempt === 20) && (composer.value || composer.innerText || '').trim() === promptText.trim()) {
-          try {
-            composer.focus();
-            syncInputValue();
-          } catch (_) {}
-        }
-        if (attempt < 50) {
-          setTimeout(() => trySubmit(attempt + 1), 100);
+        if (submitClicked || dispatchConfirmed()) {
+          jobRec.dispatchConfirmed = true;
           return;
         }
         submitClicked = true;
-        dispatchEnter();
-      } catch (_) {}
+        if (attempt === 0) {
+          const sendBtn = findSendBtn(false);
+          if (sendBtn) {
+            composer.focus();
+            sendBtn.click();
+          }
+        } else if (attempt === 1) {
+          dispatchEnter();
+        } else {
+          const form = composer.closest('form');
+          if (form && typeof form.requestSubmit === 'function') {
+            form.requestSubmit();
+          }
+        }
+        setTimeout(() => {
+          submitClicked = false;
+          if (dispatchConfirmed()) {
+            jobRec.dispatchConfirmed = true;
+          } else if (attempt < 2) {
+            trySubmit(attempt + 1);
+          }
+        }, 450);
+      } catch (_) {
+        submitClicked = false;
+        if (attempt < 2) setTimeout(() => trySubmit(attempt + 1), 450);
+      }
     };
 
     Promise.resolve().then(() => {
       setTimeout(() => trySubmit(0), 60);
     });
 
-    return JSON.stringify({ ok: true });
+    return JSON.stringify({ ok: true, dispatchPending: true });
   } catch (err) {
     return JSON.stringify({ ok: false, status: 'error', error: String(err) });
   }
@@ -4776,13 +4810,14 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
     const netGenerating = activePostStream || activePushStream;
 
     let candidateText = '';
+    let hasNewAssistantNode = false;
     if (!stillUnsent) {
       const confirmedNewTurn = Boolean(userTurnBox) && (!isBaselineNode(userTurnBox) || hasNewUserTurn);
       if (confirmedNewTurn) {
         const afterRes = extractAfterUserTurn(searchRoot, userTurnBox);
         const afterDom = cleanChrome(afterRes.text);
         if (afterDom && !isSameAsPrompt(afterDom)) {
-          if (!isOldBaselineText(afterDom) || (afterRes.hasFreshDom && afterDom.length <= 80)) {
+          if (!isOldBaselineText(afterDom)) {
             candidateText = afterDom;
           }
         }
@@ -4797,6 +4832,11 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
         const collectedAsst = [];
         for (let i = 0; i < assistantNodes.length; i++) {
           const node = assistantNodes[i];
+          const nodeNorm = normWs(cleanChrome(getNodeText(node)));
+          if (!isBaselineNode(node) && !(job.baselineEls && job.baselineEls.has(node))
+            && nodeNorm && nodeNorm !== job.baselineLastAssistantNorm) {
+            hasNewAssistantNode = true;
+          }
           if (isBeforeUserAnchor(node)) continue;
           if (job.baselineEls && job.baselineEls.has(node)) continue;
           if (isBaselineNode(node) && isOldBaselineText(cleanChrome(getNodeText(node)))) continue;
@@ -4858,6 +4898,19 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
           const est = cleanChrome(netState.esText);
           if (est && !isSameAsPrompt(est) && !isOldBaselineText(est)) candidateText = est;
         }
+      }
+
+      const candidateNorm = normWs(candidateText);
+      const sameAsLastBaseline = Boolean(
+        candidateNorm && job.baselineLastAssistantNorm && candidateNorm === job.baselineLastAssistantNorm
+      );
+      const hasNewReplyEvidence = hasNewAssistantNode || poolNet.some((entry) => {
+        const nt = normWs(cleanChrome((entry && entry.text) || ''));
+        return Boolean(nt && nt !== job.baselineLastAssistantNorm && !isOldBaselineText(nt));
+      });
+      if (sameAsLastBaseline && !hasNewReplyEvidence) {
+        job.suspectedOldReply = true;
+        candidateText = '';
       }
     }
 
@@ -5077,7 +5130,9 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
       const waitedSec = Math.round(elapsedMs / 1000);
       const msg = stillUnsent
         ? '消息已填入但未能自动触发发送，请前往该账号页面检查输入框'
-        : okPost
+        : job.suspectedOldReply
+          ? '检测到疑似旧回复，未发现本次发送产生的新消息，请前往该账号页面确认后重试'
+          : okPost
           ? ('服务端已接收消息（HTTP ' + okPost.status + '，已等待 ' + waitedSec + ' 秒），但未返回回复（可能服务端静默跳过或长连接中断），可前往查看或手动重试')
           : (!sentIntoDom && !relevantNet.some((e) => e.method === 'POST'))
             ? '未检测到发送请求发出，请检查该账号登录或网络状态后重试'

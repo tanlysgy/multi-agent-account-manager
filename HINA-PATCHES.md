@@ -38,3 +38,9 @@
 - **本次修复：** `group_history` 每条消息现在返回 `error`；`no_composer`、`logged_out`、`page_error` 返回并持久化安全页面诊断，URL 只保留 origin/path，附标题、readyState、visibilityState、窗口尺寸和 body 前 120 字并做敏感文本清理。Linux 群聊网页发送前临时给成员 WebView 设置主窗口尺寸（主窗口尺寸不可用时使用 1280×800）并显示，完成后沿既有布局恢复隐藏/位置；composer 等待从 24 次延长为 32 次。Muse 默认选择器补充 `[contenteditable="true"]` 和 `[role="textbox"]`。
 - **线程准备核对：** `prepare_group_member_thread` 仍只在已有绑定 URL，或 adapter 已明确提供 `new_chat_selectors/new_chat_url` 时导航。Muse 当前没有线程 URL 规则或新聊天 URL，因此没有猜造页面地址。
 - **待部署实测：** 需在小新部署后重启应用，重新调用 `group_send`，用 `group_history` 查看每个成员的 `error` 和页面诊断，确认 `viewport_width/height` 非零、URL 无 query、正文没有 Cookie/token；同时观察 Muse 是否真正发送新消息，避免把旧会话内容误判为成功。云端当前没有 `cargo`/`rustc`，本地已完成 `git diff --check`，Rust 编译需在有工具链的构建环境执行。
+
+## 群聊 WebView 发送重试与旧回复防误判
+
+- **修改：** `build_group_send_js` 在填入消息后按约 450ms 间隔依次尝试 adapter `sendButtonSelectors`、包含 `keydown/keypress/keyup` 与 `key/keyCode/which/code` 的 Enter 事件、`form.requestSubmit()`；每路检查 composer 是否清空、出现新 DOM 文本/忙碌状态或本次 POST。textarea 使用原生 setter 和 `input/change` 事件，contenteditable 保留 `execCommand('insertText')`，失败后回退 `textContent` 与 `input` 事件。
+- **旧回复保护：** 记录发送前最后一条 assistant 文本；轮询时若候选文本与其相同且没有新的不同 assistant 节点或网络文本，则继续等待，最终报“疑似旧回复”，不进入 `done`。同步路径已有原请求锚点和下一用户消息边界保护，本次未改动。
+- **验证：** Node 从 Rust raw string 抽取群聊发送脚本并以 `node --check` 解析通过；`git diff --check` 通过。云端无 `cargo`/`rustc`，未执行 Rust 编译；附件同步留待后续处理。
