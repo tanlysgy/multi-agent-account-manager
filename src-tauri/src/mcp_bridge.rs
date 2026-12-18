@@ -942,6 +942,10 @@ fn group_message_json(
     }
     value
   });
+  group_message_json_with_sender(message, sender)
+}
+
+fn group_message_json_with_sender(message: &crate::storage::GroupChatMessage, sender: Option<Value>) -> Value {
   let attachments: Vec<Value> = message
     .media
     .iter()
@@ -962,6 +966,7 @@ fn group_message_json(
     "content": message.content,
     "created_at": message.created_at_ms,
     "status": serde_json::to_value(message.status).unwrap_or_else(|_| json!("unknown")),
+    "error": message.error,
     "stage_label": message.stage_label,
     "reply_to_id": message.reply_to_id,
     "attachments": attachments,
@@ -1587,6 +1592,32 @@ mod tests {
     let send = list.iter().find(|t| t["name"] == "group_send").unwrap();
     assert_eq!(send["inputSchema"]["required"], json!(["group_id", "content"]));
     assert_eq!(list.len(), desktop_tools_to_mcp_list().len() + 4);
+  }
+
+  #[test]
+  fn group_history_message_includes_error_field() {
+    let message = crate::storage::GroupChatMessage {
+      id: "msg-1".to_string(),
+      role: "assistant".to_string(),
+      sender: None,
+      sender_name: "成员".to_string(),
+      content: String::new(),
+      created_at_ms: 1,
+      status: crate::storage::GroupReplyStatus::Error,
+      targets: Vec::new(),
+      error: Some("页面未找到输入框".to_string()),
+      stage_label: None,
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: Vec::new(),
+      pending_approval: None,
+      remote_id: None,
+      note_actions: Vec::new(),
+      reply_to_id: None,
+      task: None,
+    };
+    let value = group_message_json_with_sender(&message, None);
+    assert_eq!(value["error"], json!("页面未找到输入框"));
   }
 
   #[test]

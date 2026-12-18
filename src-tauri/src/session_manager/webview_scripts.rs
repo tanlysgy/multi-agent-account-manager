@@ -3574,6 +3574,24 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
       return true;
     };
 
+    const redactDiagText = (value) => String(value || '')
+      .replace(/(?:cookie|token|authorization|bearer|session|secret|password|passwd|api[_-]?key|csrf|jwt)\s*[:=]\s*[^\s,;]+/gi, '[REDACTED]')
+      .replace(/\beyJ[A-Za-z0-9_-]{20,}\b/g, '[REDACTED]')
+      .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '[REDACTED]');
+    const pageDiag = () => {
+      let bodyExcerpt = '';
+      try { bodyExcerpt = redactDiagText((document.body && document.body.innerText) || '').slice(0, 120); } catch (_) {}
+      return {
+        url: `${location.origin || ''}${location.pathname || '/'}`,
+        title: redactDiagText(document.title).slice(0, 120),
+        ready_state: document.readyState || '',
+        visibility_state: document.visibilityState || '',
+        viewport_width: window.innerWidth || document.documentElement.clientWidth || 0,
+        viewport_height: window.innerHeight || document.documentElement.clientHeight || 0,
+        body_excerpt: bodyExcerpt,
+      };
+    };
+
     const findAuthPrompt = () => {
       if (typeof window.__maamFindAuthPrompt === 'function') {
         const hit = window.__maamFindAuthPrompt();
@@ -3598,7 +3616,7 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
 
     if (window.__maamAutoApprove === true && typeof window.__maamScanAutoApprove === 'function') {
       if (window.__maamScanAutoApprove() || (typeof window.__maamHasRecentAutoApprove === 'function' && window.__maamHasRecentAutoApprove())) {
-        return JSON.stringify({ ok: false, status: 'no_composer', error: '' });
+        return JSON.stringify({ ok: false, status: 'no_composer', error: '', pageDiag: pageDiag() });
       }
     }
 
@@ -3656,7 +3674,7 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
 
     if (!composer) {
       if ((window.__maamAuthCheck && window.__maamAuthCheck.status === 'invalid') || hasLoginForm || /^\/(login|signin|signup|auth)\b/.test(path)) {
-        return JSON.stringify({ ok: false, status: 'logged_out', error: '该账号登录态已失效，请前往重新登录' });
+        return JSON.stringify({ ok: false, status: 'logged_out', error: '该账号登录态已失效，请前往重新登录', pageDiag: pageDiag() });
       }
       const bodyTxt = (document.body && document.body.innerText) || '';
       const hasRetryBtn = Array.from(document.querySelectorAll('button, a, [role="button"]')).some((el) => {
@@ -3665,7 +3683,7 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
         return /^(?:重试|Try again|退出|Log out)$/i.test(label);
       });
       if (/^\/blocked\b/.test(path) || (/(?:^|\n)\s*(?:出错了|Something went wrong|Application Error|应用出错)\s*(?:\n|$)/.test(bodyTxt) && hasRetryBtn)) {
-        return JSON.stringify({ ok: false, status: 'page_error', error: '该账号页面出错，请检查代理或清理重登' });
+        return JSON.stringify({ ok: false, status: 'page_error', error: '该账号页面出错，请检查代理或清理重登', pageDiag: pageDiag() });
       }
       if (host.includes('hark.com')) {
         const tabs = Array.from(document.querySelectorAll('button, a, [role="tab"]'));
@@ -3678,7 +3696,7 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
           }
         }
       }
-      return JSON.stringify({ ok: false, status: 'no_composer', error: '当前页面未找到聊天输入框，请切换至该账号会话页检查' });
+      return JSON.stringify({ ok: false, status: 'no_composer', error: '当前页面未找到聊天输入框，请切换至该账号会话页检查', pageDiag: pageDiag() });
     }
 
     const resolveChatColumn = (comp) => {

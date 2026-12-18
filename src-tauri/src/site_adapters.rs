@@ -90,6 +90,8 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
         "textarea[placeholder*=\"消息\"]",
         "textarea[placeholder*=\"message\" i]",
         "textarea",
+        "[contenteditable=\"true\"]",
+        "[role=\"textbox\"]",
       ]),
       send_button_selectors: svec(&[
         "button[aria-label*=\"发送\"]",

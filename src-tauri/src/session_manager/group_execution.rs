@@ -1541,6 +1541,52 @@ impl SessionManager {
     }
   }
 
+  #[cfg(target_os = "linux")]
+  fn ensure_linux_group_webview_visible(app: &AppHandle, wv: &tauri::Webview) {
+    let (width, height) = app
+      .get_window("main")
+      .and_then(|window| window.inner_size().ok())
+      .filter(|size| size.width > 0 && size.height > 0)
+      .map(|size| (size.width, size.height))
+      .unwrap_or((1280, 800));
+    let _ = wv.set_bounds(tauri::Rect {
+      position: tauri::PhysicalPosition::new(0, 0).into(),
+      size: tauri::PhysicalSize::new(width.max(1), height.max(1)).into(),
+    });
+    let _ = wv.show();
+  }
+
+  fn append_group_page_diag(message: &str, raw_diag: Option<&serde_json::Value>) -> String {
+    let Some(diag) = raw_diag.and_then(|value| value.as_object()) else {
+      return message.to_string();
+    };
+    let mut safe = serde_json::Map::new();
+    if let Some(raw_url) = diag.get("url").and_then(|value| value.as_str()) {
+      if let Ok(mut url) = url::Url::parse(raw_url) {
+        url.set_query(None);
+        url.set_fragment(None);
+        safe.insert("url".to_string(), serde_json::Value::String(url.to_string()));
+      }
+    }
+    for key in ["title", "ready_state", "visibility_state", "body_excerpt"] {
+      if let Some(value) = diag.get(key).and_then(|value| value.as_str()) {
+        safe.insert(key.to_string(), serde_json::Value::String(value.to_string()));
+      }
+    }
+    for key in ["viewport_width", "viewport_height"] {
+      if let Some(value) = diag.get(key).and_then(|value| value.as_u64()) {
+        safe.insert(key.to_string(), serde_json::Value::Number(value.into()));
+      }
+    }
+    if safe.is_empty() {
+      return message.to_string();
+    }
+    format!(
+      "{message}（页面诊断：{}）",
+      serde_json::Value::Object(safe)
+    )
+  }
+
   #[cfg(desktop)]
   pub(super) async fn wake_and_settle_group_webview(wv: &tauri::Webview) {
     let wake_js = r#"(() => {
@@ -1823,6 +1869,9 @@ impl SessionManager {
         }
       };
 
+    #[cfg(target_os = "linux")]
+    Self::ensure_linux_group_webview_visible(app, &wv);
+
     self
       .prepare_group_member_thread(group_id, member_key, &wv)
       .await;
@@ -1911,13 +1960,13 @@ impl SessionManager {
       }
       let send_js = build_group_send_js(&adapter, msg_id, &effective_prompt_text);
       let mut send_res_opt = None;
-      for attempt in 0..24 {
+      for attempt in 0..32 {
         let Some(send_res) = Self::eval_json_callback(&wv, &send_js).await else {
           break;
         };
         let ok = send_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
-        if ok || status_str != "no_composer" || attempt == 23 {
+        if ok || status_str != "no_composer" || attempt == 31 {
           send_res_opt = Some(send_res);
           break;
         }
@@ -1945,6 +1994,11 @@ impl SessionManager {
           .filter(|error| !error.trim().is_empty())
           .unwrap_or("向该账号发送消息失败")
           .to_string();
+        let err_msg = if matches!(status_str, "no_composer" | "logged_out" | "page_error") {
+          Self::append_group_page_diag(&err_msg, send_res.get("pageDiag"))
+        } else {
+          err_msg
+        };
         let final_status = if status_str == "logged_out" || status_str == "needs_auth" {
           self
             .apply_logged_out_state(app, member_key.clone(), view_instance_id)
@@ -3796,5 +3850,27 @@ impl SessionManager {
       pending_plan =
         crate::group_orchestrator::parse_commander_plan(&synth_reply, &workers, &actual_cmd_key);
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn group_page_diag_strips_url_query_and_keeps_safe_fields() {
+    let raw = serde_json::json!({
+      "url": "https://muse.ai/chat/123?token=secret&foo=bar",
+      "title": "Chat",
+      "ready_state": "complete",
+      "visibility_state": "hidden",
+      "viewport_width": 1280,
+      "viewport_height": 800,
+      "body_excerpt": "当前页面未找到输入框",
+    });
+    let result = SessionManager::append_group_page_diag("发送失败", Some(&raw));
+    assert!(result.contains("https://muse.ai/chat/123"));
+    assert!(!result.contains("token=secret"));
+    assert!(result.contains("viewport_width"));
   }
 }
