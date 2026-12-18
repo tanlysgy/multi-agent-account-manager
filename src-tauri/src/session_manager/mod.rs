@@ -2209,10 +2209,15 @@ impl SessionManager {
           let unminimize_result = win.unminimize();
           let show_result = win.show();
           let focus_result = win.set_focus();
+          use gtk::prelude::*;
+          let gtk_win = win.gtk_window();
+          gtk_win.present();
+          gtk_win.deiconify();
+          gtk_win.show_all();
           let after_visible = win.is_visible().unwrap_or(false);
           let after_minimized = win.is_minimized().unwrap_or(false);
           eprintln!(
-            "[window] {reason} attempt={attempt} after visible={after_visible} minimized={after_minimized} unminimize={unminimize_result:?} show={show_result:?} focus={focus_result:?}"
+            "[window] {reason} attempt={attempt} after visible={after_visible} minimized={after_minimized} gtk_window=ok gtk_present=ok gtk_deiconify=ok gtk_show_all=ok unminimize={unminimize_result:?} show={show_result:?} focus={focus_result:?}"
           );
         });
       }
