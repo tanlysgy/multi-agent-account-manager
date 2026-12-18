@@ -12,7 +12,8 @@
 ## Linux X11 主窗口启动与托盘唤醒
 
 - **分支：** `feat/linux-group-dispatch`
-- **根因：** 动态创建主窗口后，Linux 没有显式执行 `unminimize/show/set_focus`；GTK/X11 对未映射或 Iconic 窗口的可见、焦点状态可能造成托盘切换误判为隐藏。
-- **修改：** Linux 启动完成 WebView 挂载后显式唤醒主窗口；Linux 托盘切换把 `is_minimized` 纳入隐藏判断，唤醒分支强制执行 `unminimize/show/set_focus`。
-- **范围：** 仅修改 Linux 窗口生命周期判断，未修改 Windows/macOS、账号协议、同步加密、额度算法或 IM。
+- **根因：** 动态创建主窗口后，Linux 的同步 `show` 可能早于 GTK/X11 完成窗口映射；同时托盘切换原先只看 visible/focused，Iconic 窗口可能被误判为隐藏。账号 WebView 隐藏路径集中在会话切换、预热视图回收和临时 Cookie 视图，未发现误隐藏 `main` 的启动期路径；前端 `hide()` 均是 DOM 弹层收起。
+- **修改：** 移除启动处过早的同步唤醒，改为 Linux 专用主线程投递并在 0/80/240/600/1200ms 重试，每次记录 `[window]` 前后 visible/minimized 及操作结果。托盘切换现在在主线程执行，把 `is_minimized` 纳入隐藏判断，唤醒分支复用带验证和重试的显示逻辑；CloseRequested 也记录隐藏状态。账号切回 manager 后 Linux 显式 `show/set_focus` manager WebView，配合既有 bounds/layout 和层级恢复。
+- **Hina 导航核查：** `src/main.ts` 的 `viewMode`、桌面导航和账号列表仍保留回到 manager 的入口；`hide_foreground_slot` 会隐藏当前账号并调用 `apply_desktop_layout_locked` 恢复 manager bounds。没有足够证据证明前端需要额外导航改动，保留 Linux manager WebView 的最小可见性兜底。
+- **范围：** 仅修改 Linux 窗口生命周期和 Linux manager WebView 恢复，未修改 Windows/macOS、账号协议、同步加密、额度算法或 IM。
 - **凭证处理：** 未读取或输出凭证。

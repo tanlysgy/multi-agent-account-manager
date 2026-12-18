@@ -3189,6 +3189,9 @@ pub fn run() {
         });
       }
     }
+    #[cfg(target_os = "linux")]
+    SessionManager::schedule_linux_startup_show(app);
+    #[cfg(not(target_os = "linux"))]
     if let Some(win) = app.get_window("main") {
       let _ = win.unminimize();
       let _ = win.show();
@@ -3295,13 +3298,6 @@ pub fn run() {
         #[cfg(not(windows))]
         let _ = _manager_wv.set_zoom(initial_zoom);
 
-        #[cfg(target_os = "linux")]
-        {
-          let _ = main_window.unminimize();
-          let _ = main_window.show();
-          let _ = main_window.set_focus();
-        }
-
         let app_for_resize = app.handle().clone();
         let mgr_for_resize = Arc::clone(&session_mgr);
         let resize_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -3346,12 +3342,26 @@ pub fn run() {
               api.prevent_close();
               mgr_for_resize.set_main_window_focused(false);
               if let Some(win) = app_for_resize.get_window("main") {
+                #[cfg(target_os = "linux")]
+                eprintln!(
+                  "[window] close-request hide before visible={} minimized={}",
+                  win.is_visible().unwrap_or(false),
+                  win.is_minimized().unwrap_or(false)
+                );
+                #[cfg(target_os = "linux")]
+                let hide_result = win.hide();
+                #[cfg(not(target_os = "linux"))]
                 let _ = win.hide();
+                #[cfg(target_os = "linux")]
+                eprintln!("[window] close-request hide result={hide_result:?}");
               }
             }
           }
           _ => {}
         });
+
+        #[cfg(target_os = "linux")]
+        SessionManager::schedule_linux_startup_show(app.handle());
       }
 
       #[cfg(mobile)]

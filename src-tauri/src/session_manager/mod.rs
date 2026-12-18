@@ -2184,24 +2184,87 @@ impl SessionManager {
     Ok(())
   }
 
+  #[cfg(target_os = "linux")]
+  fn schedule_linux_window_reveal(app: &AppHandle, reason: &'static str) {
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+      let mut previous_delay_ms = 0_u64;
+      for (attempt, target_delay_ms) in [0_u64, 80, 240, 600, 1200].into_iter().enumerate() {
+        let delay_ms = target_delay_ms.saturating_sub(previous_delay_ms);
+        if delay_ms != 0 {
+          std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        previous_delay_ms = target_delay_ms;
+        let app_inner = app_handle.clone();
+        let _ = app_handle.run_on_main_thread(move || {
+          let Some(win) = app_inner.get_window("main") else {
+            eprintln!("[window] {reason} attempt={attempt} main=missing");
+            return;
+          };
+          let before_visible = win.is_visible().unwrap_or(false);
+          let before_minimized = win.is_minimized().unwrap_or(false);
+          eprintln!(
+            "[window] {reason} attempt={attempt} before visible={before_visible} minimized={before_minimized}"
+          );
+          let unminimize_result = win.unminimize();
+          let show_result = win.show();
+          let focus_result = win.set_focus();
+          let after_visible = win.is_visible().unwrap_or(false);
+          let after_minimized = win.is_minimized().unwrap_or(false);
+          eprintln!(
+            "[window] {reason} attempt={attempt} after visible={after_visible} minimized={after_minimized} unminimize={unminimize_result:?} show={show_result:?} focus={focus_result:?}"
+          );
+        });
+      }
+    });
+  }
+
+  #[cfg(target_os = "linux")]
+  pub(crate) fn schedule_linux_startup_show(app: &AppHandle) {
+    Self::schedule_linux_window_reveal(app, "startup-show");
+  }
+
   #[cfg(desktop)]
   pub fn toggle_main_window(app: &AppHandle) {
-    let Some(win) = app.get_window("main") else {
-      return;
-    };
-    let visible = win.is_visible().unwrap_or(false);
-    let focused = win.is_focused().unwrap_or(false);
-    #[cfg(target_os = "linux")]
-    let should_hide = visible && focused && !win.is_minimized().unwrap_or(false);
-    #[cfg(not(target_os = "linux"))]
-    let should_hide = visible && focused;
-    if should_hide {
-      let _ = win.hide();
-    } else {
-      let _ = win.unminimize();
-      let _ = win.show();
-      let _ = win.set_focus();
-    }
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+      let Some(win) = app_handle.get_window("main") else {
+        #[cfg(target_os = "linux")]
+        eprintln!("[window] tray-toggle main=missing");
+        return;
+      };
+      let visible = win.is_visible().unwrap_or(false);
+      let focused = win.is_focused().unwrap_or(false);
+      #[cfg(target_os = "linux")]
+      let minimized = win.is_minimized().unwrap_or(false);
+      #[cfg(target_os = "linux")]
+      let should_hide = visible && focused && !minimized;
+      #[cfg(not(target_os = "linux"))]
+      let should_hide = visible && focused;
+      #[cfg(target_os = "linux")]
+      eprintln!(
+        "[window] tray-toggle before visible={visible} focused={focused} minimized={minimized} should_hide={should_hide}"
+      );
+      if should_hide {
+        #[cfg(target_os = "linux")]
+        let hide_result = win.hide();
+        #[cfg(not(target_os = "linux"))]
+        let _ = win.hide();
+        #[cfg(target_os = "linux")]
+        eprintln!("[window] tray-toggle hide result={hide_result:?}");
+      } else {
+        #[cfg(target_os = "linux")]
+        {
+          Self::schedule_linux_window_reveal(&app_handle, "tray-reveal");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+          let _ = win.unminimize();
+          let _ = win.show();
+          let _ = win.set_focus();
+        }
+      }
+    });
   }
 
   #[cfg(desktop)]
@@ -3486,6 +3549,20 @@ impl SessionManager {
         let _ = main_win.set_title(APP_TITLE);
       }
       Self::apply_desktop_layout_locked(app, locked);
+      #[cfg(target_os = "linux")]
+      {
+        let app_inner = app.clone();
+        let _ = app.run_on_main_thread(move || {
+          if let Some(manager_wv) = app_inner.get_webview("manager") {
+            platform::raise_desktop_webview_to_front(&manager_wv);
+            let show_result = manager_wv.show();
+            let focus_result = manager_wv.set_focus();
+            eprintln!(
+              "[window] manager-restore show={show_result:?} focus={focus_result:?}"
+            );
+          }
+        });
+      }
     }
   }
 
