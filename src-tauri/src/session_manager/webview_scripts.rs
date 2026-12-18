@@ -3578,9 +3578,26 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
       .replace(/(?:cookie|token|authorization|bearer|session|secret|password|passwd|api[_-]?key|csrf|jwt)\s*[:=]\s*[^\s,;]+/gi, '[REDACTED]')
       .replace(/\beyJ[A-Za-z0-9_-]{20,}\b/g, '[REDACTED]')
       .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '[REDACTED]');
-    const pageDiag = () => {
+    const pageDiag = (composerEl = null, sendInfo = null) => {
       let bodyExcerpt = '';
       try { bodyExcerpt = redactDiagText((document.body && document.body.innerText) || '').slice(0, 120); } catch (_) {}
+      let composerTextLength = 0;
+      if (composerEl && composerEl.isConnected) {
+        try {
+          composerTextLength = ((composerEl.tagName === 'TEXTAREA' || composerEl.tagName === 'INPUT')
+            ? String(composerEl.value || '')
+            : String(composerEl.innerText || composerEl.textContent || '')).length;
+        } catch (_) {}
+      }
+      const visibleButtonAriaLabels = [];
+      try {
+        for (const button of document.querySelectorAll('button, [role="button"]')) {
+          if (!isVisibleEl(button, 12, 12)) continue;
+          const label = redactDiagText(button.getAttribute('aria-label') || '').trim();
+          if (label && !visibleButtonAriaLabels.includes(label)) visibleButtonAriaLabels.push(label);
+          if (visibleButtonAriaLabels.length >= 10) break;
+        }
+      } catch (_) {}
       return {
         url: `${location.origin || ''}${location.pathname || '/'}`,
         title: redactDiagText(document.title).slice(0, 120),
@@ -3589,6 +3606,16 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
         viewport_width: window.innerWidth || document.documentElement.clientWidth || 0,
         viewport_height: window.innerHeight || document.documentElement.clientHeight || 0,
         body_excerpt: bodyExcerpt,
+        composer_tag: composerEl && composerEl.isConnected ? String(composerEl.tagName || '').toLowerCase() : '',
+        composer_type: composerEl && composerEl.isConnected
+          ? (composerEl.getAttribute('type') || composerEl.getAttribute('contenteditable') || composerEl.getAttribute('role') || '')
+          : '',
+        composer_text_length: composerTextLength,
+        send_button_selector: sendInfo && sendInfo.selector ? String(sendInfo.selector) : '',
+        send_button_disabled: sendInfo && sendInfo.button
+          ? Boolean(sendInfo.button.disabled || sendInfo.button.getAttribute('aria-disabled') === 'true')
+          : null,
+        visible_button_aria_labels: visibleButtonAriaLabels,
       };
     };
 
@@ -3955,6 +3982,27 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
     window.__maamGroupJobs[jobId] = jobRec;
 
     composer.focus();
+    const dispatchComposerInputEvents = () => {
+      try { composer.focus(); } catch (_) {}
+      try {
+        composer.dispatchEvent(new InputEvent('beforeinput', {
+          bubbles: true,
+          cancelable: true,
+          inputType: 'insertText',
+          data: promptText,
+        }));
+      } catch (_) {}
+      try {
+        composer.dispatchEvent(new InputEvent('input', {
+          bubbles: true,
+          cancelable: true,
+          inputType: 'insertText',
+          data: promptText,
+        }));
+      } catch (_) {
+        composer.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    };
     const syncInputValue = () => {
       if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
         const tracker = composer._valueTracker;
@@ -3968,10 +4016,7 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
         } else {
           composer.value = promptText;
         }
-        try {
-          composer.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: promptText }));
-        } catch (_) {}
-        composer.dispatchEvent(new Event('input', { bubbles: true }));
+        dispatchComposerInputEvents();
         composer.dispatchEvent(new Event('change', { bubbles: true }));
       } else {
         try {
@@ -3986,28 +4031,28 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
         } catch (_) {}
         if ((composer.innerText || '').trim() !== promptText.trim()) {
           composer.textContent = promptText;
-          try {
-            composer.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: promptText }));
-          } catch (_) {}
-          try {
-            composer.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: promptText }));
-          } catch (_) {
-            composer.dispatchEvent(new Event('input', { bubbles: true }));
-          }
         }
+        dispatchComposerInputEvents();
       }
     };
     syncInputValue();
 
-    const isUsableSendBtn = (b) => {
-      if (!b || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+    const isApprovalButton = (b) => {
+      if (!b || !b.closest) return false;
+      const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim();
+      const modal = b.closest('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="approval" i], [class*="permission" i], [class*="consent" i], [class*="authorize" i]');
+      return Boolean(modal && /批准|允许|确认|approve|allow|confirm/i.test(label));
+    };
+    const isUsableSendBtn = (b, allowDisabled = false) => {
+      if (!b || isApprovalButton(b)) return false;
+      if (!allowDisabled && (b.disabled || b.getAttribute('aria-disabled') === 'true')) return false;
       if (!isVisibleEl(b, 16, 16)) return false;
       const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
       if (/stop|停止|attach|upload|voice|mic|record|menu|上传|附件|附加|语音|录音|听写|dictat|模型/.test(label)) return false;
       return true;
     };
 
-    const findSendBtn = (allowSvgFallback) => {
+    const findSendBtn = (allowDisabled = false, allowSvgFallback = true) => {
       const scopes = [];
       const form = composer.closest('form');
       if (form) scopes.push(form);
@@ -4023,24 +4068,24 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
           try {
             const btns = Array.from(scope.querySelectorAll(sel));
             for (const b of btns) {
-              if (isUsableSendBtn(b)) return b;
+              if (isUsableSendBtn(b, allowDisabled)) return { button: b, selector: sel };
             }
           } catch (_) {}
         }
         try {
           const globalBtns = Array.from(document.querySelectorAll(sel));
           for (const b of globalBtns) {
-            if (isUsableSendBtn(b)) return b;
+            if (isUsableSendBtn(b, allowDisabled)) return { button: b, selector: sel };
           }
         } catch (_) {}
       }
       for (const scope of scopes) {
         const btns = Array.from(scope.querySelectorAll('button, [role="button"]'));
         for (const b of btns) {
-          if (!isUsableSendBtn(b)) continue;
+          if (!isUsableSendBtn(b, allowDisabled)) continue;
           const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
           if (b.getAttribute('type') === 'submit' || /send|submit|发送|提交|提问/.test(label)) {
-            return b;
+            return { button: b, selector: b.getAttribute('type') === 'submit' ? 'button[type="submit"]' : 'button, [role="button"]' };
           }
         }
       }
@@ -4061,16 +4106,37 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
         }
         if (near) {
           const btns = Array.from(near.querySelectorAll('button, [role="button"]')).filter((b) => {
-            if (!isUsableSendBtn(b)) return false;
+            if (!isUsableSendBtn(b, allowDisabled)) return false;
             const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
             if (/plus|add|新建|历史/.test(label)) return false;
             return Boolean(b.querySelector('svg'));
           });
-          if (btns.length > 0) return btns[btns.length - 1];
+          if (btns.length > 0) return { button: btns[btns.length - 1], selector: 'svg send fallback' };
         }
       }
       return null;
     };
+
+    const waitForEnabledSendButton = () => new Promise((resolve) => {
+      const startedAt = Date.now();
+      const check = () => {
+        const info = findSendBtn(true);
+        if (info) {
+          jobRec.sendInfo = info;
+          const disabled = Boolean(info.button.disabled || info.button.getAttribute('aria-disabled') === 'true');
+          if (!disabled) {
+            resolve(info);
+            return;
+          }
+        }
+        if (Date.now() - startedAt >= 3000) {
+          resolve(null);
+          return;
+        }
+        setTimeout(check, 100);
+      };
+      check();
+    });
 
     const dispatchEnter = () => {
       try {
@@ -4106,7 +4172,7 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
       ));
     };
     let submitClicked = false;
-    const trySubmit = (attempt) => {
+    const trySubmit = async (attempt) => {
       try {
         if (submitClicked || dispatchConfirmed()) {
           jobRec.dispatchConfirmed = true;
@@ -4114,10 +4180,10 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
         }
         submitClicked = true;
         if (attempt === 0) {
-          const sendBtn = findSendBtn(false);
-          if (sendBtn) {
+          const sendInfo = await waitForEnabledSendButton();
+          if (sendInfo && sendInfo.button && !sendInfo.button.disabled && sendInfo.button.getAttribute('aria-disabled') !== 'true' && !dispatchConfirmed()) {
             composer.focus();
-            sendBtn.click();
+            sendInfo.button.click();
           }
         } else if (attempt === 1) {
           dispatchEnter();
@@ -5113,6 +5179,96 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
       return false;
     };
     const hasDisabledSendBtn = stillUnsent && detectDisabledSendBtn();
+    const redactDiagText = (value) => String(value || '')
+      .replace(/(?:cookie|token|authorization|bearer|session|secret|password|passwd|api[_-]?key|csrf|jwt)\s*[:=]\s*[^\s,;]+/gi, '[REDACTED]')
+      .replace(/\beyJ[A-Za-z0-9_-]{20,}\b/g, '[REDACTED]')
+      .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '[REDACTED]');
+    const isApprovalButton = (b) => {
+      if (!b || !b.closest) return false;
+      const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim();
+      const modal = b.closest('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="approval" i], [class*="permission" i], [class*="consent" i], [class*="authorize" i]');
+      return Boolean(modal && /批准|允许|确认|approve|allow|confirm/i.test(label));
+    };
+    const findSendDiag = () => {
+      if (!activeComposer) return null;
+      const scopes = [];
+      const form = activeComposer.closest && activeComposer.closest('form');
+      if (form) scopes.push(form);
+      if (composerBar && !scopes.includes(composerBar)) scopes.push(composerBar);
+      let cur = activeComposer.parentElement;
+      for (let d = 0; cur && d < 6; d++) {
+        if (!scopes.includes(cur)) scopes.push(cur);
+        cur = cur.parentElement;
+      }
+      const isCandidate = (b) => {
+        if (!b || !b.isConnected || isApprovalButton(b) || !isVisibleEl(b, 16, 16)) return false;
+        const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+        if (/stop|停止|attach|upload|voice|mic|record|menu|上传|附件|附加|语音|录音|听写|dictat|模型/.test(label)) return false;
+        return true;
+      };
+      const adapterSendSels = Array.isArray(adapter.sendButtonSelectors) ? adapter.sendButtonSelectors : [];
+      for (const sel of adapterSendSels) {
+        if (!sel) continue;
+        for (const scope of scopes) {
+          try {
+            for (const b of scope.querySelectorAll(sel)) {
+              if (isCandidate(b)) return { selector: sel, button: b };
+            }
+          } catch (_) {}
+        }
+      }
+      for (const scope of scopes) {
+        for (const b of scope.querySelectorAll('button, [role="button"]')) {
+          if (!isCandidate(b)) continue;
+          const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+          if (b.getAttribute('type') === 'submit' || /send|submit|发送|提交|提问/.test(label)) {
+            return { selector: b.getAttribute('type') === 'submit' ? 'button[type="submit"]' : 'button, [role="button"]', button: b };
+          }
+        }
+      }
+      return null;
+    };
+    const pageDiag = () => {
+      let bodyExcerpt = '';
+      try { bodyExcerpt = redactDiagText((document.body && document.body.innerText) || '').slice(0, 120); } catch (_) {}
+      let composerTextLength = 0;
+      if (activeComposer && activeComposer.isConnected) {
+        try {
+          composerTextLength = ((activeComposer.tagName === 'TEXTAREA' || activeComposer.tagName === 'INPUT')
+            ? String(activeComposer.value || '')
+            : String(activeComposer.innerText || activeComposer.textContent || '')).length;
+        } catch (_) {}
+      }
+      const sendInfo = findSendDiag();
+      const visibleButtonAriaLabels = [];
+      try {
+        for (const button of document.querySelectorAll('button, [role="button"]')) {
+          if (!isVisibleEl(button, 12, 12)) continue;
+          const label = redactDiagText(button.getAttribute('aria-label') || '').trim();
+          if (label && !visibleButtonAriaLabels.includes(label)) visibleButtonAriaLabels.push(label);
+          if (visibleButtonAriaLabels.length >= 10) break;
+        }
+      } catch (_) {}
+      return {
+        url: `${location.origin || ''}${location.pathname || '/'}`,
+        title: redactDiagText(document.title).slice(0, 120),
+        ready_state: document.readyState || '',
+        visibility_state: document.visibilityState || '',
+        viewport_width: window.innerWidth || document.documentElement.clientWidth || 0,
+        viewport_height: window.innerHeight || document.documentElement.clientHeight || 0,
+        body_excerpt: bodyExcerpt,
+        composer_tag: activeComposer && activeComposer.isConnected ? String(activeComposer.tagName || '').toLowerCase() : '',
+        composer_type: activeComposer && activeComposer.isConnected
+          ? (activeComposer.getAttribute('type') || activeComposer.getAttribute('contenteditable') || activeComposer.getAttribute('role') || '')
+          : '',
+        composer_text_length: composerTextLength,
+        send_button_selector: sendInfo ? String(sendInfo.selector || '') : '',
+        send_button_disabled: sendInfo && sendInfo.button
+          ? Boolean(sendInfo.button.disabled || sendInfo.button.getAttribute('aria-disabled') === 'true')
+          : null,
+        visible_button_aria_labels: visibleButtonAriaLabels,
+      };
+    };
 
     if (isAsyncAgent && !job.lastText && !progressText && sentIntoDom && elapsedMs >= 7000) {
       progressText = okPost
@@ -5137,7 +5293,9 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
           : (!sentIntoDom && !relevantNet.some((e) => e.method === 'POST'))
             ? '未检测到发送请求发出，请检查该账号登录或网络状态后重试'
             : ('发送后未检测到新回复（已等待 ' + waitedSec + ' 秒），可前往查看或手动重试');
-      return JSON.stringify({ state: 'error', text: '', error: msg });
+      const errorResult = { state: 'error', text: '', error: msg };
+      if (stillUnsent) errorResult.pageDiag = pageDiag();
+      return JSON.stringify(errorResult);
     }
 
     return JSON.stringify({ state: 'streaming', text: progressText, transient: Boolean(progressText) });

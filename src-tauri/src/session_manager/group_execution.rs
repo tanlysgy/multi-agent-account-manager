@@ -1573,9 +1573,27 @@ impl SessionManager {
         safe.insert(key.to_string(), serde_json::Value::String(value.to_string()));
       }
     }
-    for key in ["viewport_width", "viewport_height"] {
+    for key in ["viewport_width", "viewport_height", "composer_text_length"] {
       if let Some(value) = diag.get(key).and_then(|value| value.as_u64()) {
         safe.insert(key.to_string(), serde_json::Value::Number(value.into()));
+      }
+    }
+    for key in ["composer_tag", "composer_type", "send_button_selector"] {
+      if let Some(value) = diag.get(key).and_then(|value| value.as_str()) {
+        safe.insert(key.to_string(), serde_json::Value::String(value.to_string()));
+      }
+    }
+    if let Some(value) = diag.get("send_button_disabled").and_then(|value| value.as_bool()) {
+      safe.insert("send_button_disabled".to_string(), serde_json::Value::Bool(value));
+    }
+    if let Some(values) = diag.get("visible_button_aria_labels").and_then(|value| value.as_array()) {
+      let labels: Vec<serde_json::Value> = values
+        .iter()
+        .filter_map(|value| value.as_str().map(|text| serde_json::Value::String(text.to_string())))
+        .take(10)
+        .collect();
+      if !labels.is_empty() {
+        safe.insert("visible_button_aria_labels".to_string(), serde_json::Value::Array(labels));
       }
     }
     if safe.is_empty() {
@@ -2403,6 +2421,8 @@ impl SessionManager {
             } else {
               String::new()
             };
+            let err_msg = err_opt.unwrap_or_else(|| "生成回复失败".to_string());
+            let err_msg = Self::append_group_page_diag(&err_msg, res.get("pageDiag"));
             self
               .update_group_message_state(
                 app,
@@ -2410,7 +2430,7 @@ impl SessionManager {
                 msg_id,
                 GroupReplyStatus::Error,
                 Some(final_text),
-                Some(Some(err_opt.unwrap_or_else(|| "生成回复失败".to_string()))),
+                Some(Some(err_msg)),
                 true,
               )
               .await;

@@ -44,3 +44,9 @@
 - **修改：** `build_group_send_js` 在填入消息后按约 450ms 间隔依次尝试 adapter `sendButtonSelectors`、包含 `keydown/keypress/keyup` 与 `key/keyCode/which/code` 的 Enter 事件、`form.requestSubmit()`；每路检查 composer 是否清空、出现新 DOM 文本/忙碌状态或本次 POST。textarea 使用原生 setter 和 `input/change` 事件，contenteditable 保留 `execCommand('insertText')`，失败后回退 `textContent` 与 `input` 事件。
 - **旧回复保护：** 记录发送前最后一条 assistant 文本；轮询时若候选文本与其相同且没有新的不同 assistant 节点或网络文本，则继续等待，最终报“疑似旧回复”，不进入 `done`。同步路径已有原请求锚点和下一用户消息边界保护，本次未改动。
 - **验证：** Node 从 Rust raw string 抽取群聊发送脚本并以 `node --check` 解析通过；`git diff --check` 通过。云端无 `cargo`/`rustc`，未执行 Rust 编译；附件同步留待后续处理。
+
+## 群聊发送诊断与 disabled 按钮等待
+
+- **修改：** “消息已填入但未能自动触发发送”的轮询错误现在附带 origin/path、标题、readyState、visibilityState、viewport、body 前 120 字，以及 composer 标签/类型/文本长度、命中的发送按钮 selector 和 disabled 状态、可见按钮 aria-label 前 10 个；诊断继续清理 query、token 类文本。发送填入后重新 focus 并派发 `beforeinput`/`input`，发送按钮 disabled 时最多轮询约 3 秒再点击。
+- **批准类按钮：** 模态或批准相关按钮只进入诊断信息，不进入自动发送点击路径。
+- **验证：** 从 Rust raw string 抽取 `build_group_send_js` 与 `build_group_poll_js` 后，Node `--check` 均通过；`git diff --check` 通过。云端与小新均无 `cargo`/`rustc`，未执行 Rust 编译；小新当前没有该仓库工作树，未进行部署或“资源共享-同步开发群”重发，待部署后通过 `group_history` 核对上述 error 诊断字段。
