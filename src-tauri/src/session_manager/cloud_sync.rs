@@ -1527,7 +1527,7 @@ impl SessionManager {
         .await;
       self
         .local_mcp
-        .sync_with_config(Arc::clone(self), local_mcp_cfg)
+        .sync_with_config(Arc::clone(self), app.clone(), local_mcp_cfg)
         .await;
       self
         .im_channels

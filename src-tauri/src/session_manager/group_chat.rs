@@ -928,7 +928,7 @@ impl SessionManager {
     self.emit_snapshot(app, &snap);
     self
       .local_mcp
-      .sync_with_config(Arc::clone(self), next_cfg)
+      .sync_with_config(Arc::clone(self), app.clone(), next_cfg)
       .await;
     Ok((snap, self.local_mcp.status()))
   }

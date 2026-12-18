@@ -2,8 +2,9 @@ use crate::browser_bridge::{constant_time_eq, generate_bridge_token};
 use crate::desktop_tools::{classify_tool_risk, desktop_tool_schemas, DesktopToolRisk};
 use crate::session_manager::SessionManager;
 use crate::storage::{
-  default_local_mcp_port, ComputerUseApprovalMode, LocalMcpServerConfig, LocalMcpStatus,
-  McpDiscoveredToolInfo, McpServerConfig, McpTransportKind,
+  base_account_key, default_local_mcp_port, AccountKey, ComputerUseApprovalMode,
+  LocalMcpServerConfig, LocalMcpStatus, McpDiscoveredToolInfo, McpServerConfig,
+  McpTransportKind,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -15,6 +16,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+use tauri::AppHandle;
 
 const MCP_DISCOVER_TIMEOUT: Duration = Duration::from_secs(25);
 #[cfg(desktop)]
@@ -794,6 +796,349 @@ pub fn desktop_tools_to_mcp_list() -> Vec<Value> {
     .collect()
 }
 
+fn group_mcp_tool_schemas() -> Vec<Value> {
+  vec![
+    json!({
+      "name": "group_list",
+      "description": "列出本地群聊及其成员、最近消息时间和消息数。不会返回凭据。",
+      "inputSchema": { "type": "object", "properties": {} }
+    }),
+    json!({
+      "name": "group_history",
+      "description": "读取指定群聊的最近消息；附件只返回引用和文件名。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "group_id": { "type": "string", "minLength": 1 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
+          "since_msg_id": { "type": "string" }
+        },
+        "required": ["group_id"]
+      }
+    }),
+    json!({
+      "name": "group_send",
+      "description": "向本地群聊发送消息并返回消息 ID；成员回复通过 group_history 读取。target_members 使用 provider_id:uuid 标识。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "group_id": { "type": "string", "minLength": 1 },
+          "content": { "type": "string", "minLength": 1 },
+          "target_members": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "reply_to_id": { "type": "string" }
+        },
+        "required": ["group_id", "content"]
+      }
+    }),
+    json!({
+      "name": "account_status",
+      "description": "读取账号总数、账号标识、显示名、登录状态和安全额度摘要。不会返回凭据。",
+      "inputSchema": { "type": "object", "properties": {} }
+    }),
+  ]
+}
+
+pub fn local_mcp_tools_to_mcp_list() -> Vec<Value> {
+  let mut tools = desktop_tools_to_mcp_list();
+  tools.extend(group_mcp_tool_schemas());
+  tools
+}
+
+fn local_mcp_tool_risk(name: &str, args: &Value) -> DesktopToolRisk {
+  match name {
+    "group_list" | "group_history" | "account_status" => DesktopToolRisk::ReadOnly,
+    "group_send" => DesktopToolRisk::Gui,
+    _ => classify_tool_risk(name, args),
+  }
+}
+
+fn local_mcp_policy_error(
+  risk: DesktopToolRisk,
+  approval_mode: ComputerUseApprovalMode,
+) -> Option<&'static str> {
+  match (risk, approval_mode) {
+    (DesktopToolRisk::ReadOnly, _) => None,
+    (_, ComputerUseApprovalMode::AlwaysAsk) => {
+      Some("本地 MCP 通道处于「每次询问」安全模式，仅允许只读工具，请在叠号设置中调整权限策略后再调用。")
+    }
+    (DesktopToolRisk::HighRisk, ComputerUseApprovalMode::AutoGuiAskShell) => Some(
+      "本地 MCP 通道当前仅允许只读与常规桌面操作，高危操作（Shell/写文件）需要开启「完全自动」模式。",
+    ),
+    _ => None,
+  }
+}
+
+fn account_key_id(key: &AccountKey) -> String {
+  format!("{}:{}", key.provider_id.as_str(), key.uuid)
+}
+
+fn account_key_json(key: &AccountKey) -> Value {
+  json!({
+    "id": account_key_id(key),
+    "provider_id": key.provider_id,
+    "uuid": key.uuid,
+  })
+}
+
+fn display_name_for_key(snapshot: &crate::session_manager::ManagerSnapshot, key: &AccountKey) -> String {
+  let base = base_account_key(key);
+  if let Some(account) = snapshot.accounts.iter().find(|account| {
+    account.provider_id == base.provider_id && account.uuid == base.uuid
+  }) {
+    if let Some(role_uid) = key.uuid.split_once('#').and_then(|(_, role)| (!role.is_empty()).then_some(role)) {
+      if let Some(agent) = account.cue_agents.iter().find(|agent| agent.agent_uid == role_uid) {
+        return format!("{}·{}", agent.name, account.alias);
+      }
+    }
+    return account.alias.clone();
+  }
+  snapshot
+    .external_agents
+    .iter()
+    .find(|agent| agent.account_key() == *key)
+    .map(|agent| agent.name.clone())
+    .unwrap_or_else(|| key.uuid.clone())
+}
+
+fn group_member_json(
+  snapshot: &crate::session_manager::ManagerSnapshot,
+  group: &crate::storage::GroupChatRecord,
+  member: &AccountKey,
+) -> Value {
+  let role = group
+    .member_roles
+    .iter()
+    .find(|item| item.member == *member)
+    .map(|item| item.role.trim())
+    .filter(|role| !role.is_empty())
+    .map(str::to_string)
+    .or_else(|| {
+      group
+        .commander
+        .as_ref()
+        .filter(|commander| **commander == *member)
+        .map(|_| "指挥官".to_string())
+    })
+    .unwrap_or_else(|| "成员".to_string());
+  let mut result = account_key_json(member);
+  if let Some(obj) = result.as_object_mut() {
+    obj.insert("display_name".to_string(), json!(display_name_for_key(snapshot, member)));
+    obj.insert("role".to_string(), json!(role));
+  }
+  result
+}
+
+fn group_message_json(
+  snapshot: &crate::session_manager::ManagerSnapshot,
+  message: &crate::storage::GroupChatMessage,
+) -> Value {
+  let sender = message.sender.as_ref().map(|key| {
+    let mut value = account_key_json(key);
+    if let Some(obj) = value.as_object_mut() {
+      obj.insert("display_name".to_string(), json!(display_name_for_key(snapshot, key)));
+    }
+    value
+  });
+  let attachments: Vec<Value> = message
+    .media
+    .iter()
+    .map(|media| {
+      json!({
+        "kind": media.kind,
+        "filename": media.name,
+        "mime_type": media.mime_type,
+        "size_bytes": media.size_bytes,
+      })
+    })
+    .collect();
+  json!({
+    "id": message.id,
+    "role": message.role,
+    "sender": sender,
+    "sender_name": message.sender_name,
+    "content": message.content,
+    "created_at": message.created_at_ms,
+    "status": serde_json::to_value(message.status).unwrap_or_else(|_| json!("unknown")),
+    "stage_label": message.stage_label,
+    "reply_to_id": message.reply_to_id,
+    "attachments": attachments,
+  })
+}
+
+fn required_string(args: &Value, name: &str) -> Result<String, String> {
+  let value = args
+    .get(name)
+    .and_then(|value| value.as_str())
+    .map(str::trim)
+    .filter(|value| !value.is_empty())
+    .ok_or_else(|| format!("参数 {name} 不能为空"))?;
+  Ok(value.to_string())
+}
+
+fn parse_target_members(args: &Value) -> Result<Option<Vec<AccountKey>>, String> {
+  let Some(value) = args.get("target_members") else {
+    return Ok(None);
+  };
+  let values = value
+    .as_array()
+    .ok_or_else(|| "参数 target_members 必须是字符串数组".to_string())?;
+  if values.is_empty() {
+    return Ok(None);
+  }
+  let mut members = Vec::with_capacity(values.len());
+  for value in values {
+    let raw = value
+      .as_str()
+      .map(str::trim)
+      .filter(|value| !value.is_empty())
+      .ok_or_else(|| "参数 target_members 中的成员标识必须是非空字符串".to_string())?;
+    let (provider_id, uuid) = raw
+      .split_once(':')
+      .filter(|(provider_id, uuid)| !provider_id.trim().is_empty() && !uuid.trim().is_empty())
+      .ok_or_else(|| "参数 target_members 的成员标识必须使用 provider_id:uuid 格式".to_string())?;
+    let key = serde_json::from_value::<AccountKey>(json!({
+      "providerId": provider_id.trim(),
+      "uuid": uuid.trim(),
+    }))
+    .map_err(|_| "参数 target_members 包含无效成员标识".to_string())?;
+    if !members.contains(&key) {
+      members.push(key);
+    }
+  }
+  Ok(Some(members))
+}
+
+async fn execute_group_mcp_tool(
+  tool_name: &str,
+  args: &Value,
+  mgr: Arc<SessionManager>,
+  app: AppHandle,
+) -> Result<String, String> {
+  match tool_name {
+    "group_list" => {
+      let snapshot = mgr.get_snapshot().await;
+      let groups: Vec<Value> = snapshot
+        .group_chats
+        .iter()
+        .map(|group| {
+          let recent_message_at = group.messages.iter().map(|message| message.created_at_ms).max();
+          json!({
+            "id": group.id,
+            "name": group.name,
+            "members": group.members.iter().map(|member| group_member_json(&snapshot, group, member)).collect::<Vec<_>>(),
+            "recent_message_at": recent_message_at,
+            "message_count": group.messages.len(),
+          })
+        })
+        .collect();
+      Ok(json!({ "groups": groups }).to_string())
+    }
+    "group_history" => {
+      let group_id = required_string(args, "group_id")?;
+      let limit = match args.get("limit") {
+        None => 20,
+        Some(value) => value
+          .as_u64()
+          .filter(|limit| (1..=100).contains(limit))
+          .ok_or_else(|| "参数 limit 必须是 1 到 100 的整数".to_string())? as usize,
+      };
+      let since_msg_id = args
+        .get("since_msg_id")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+      let snapshot = mgr.get_snapshot().await;
+      let group = snapshot
+        .group_chats
+        .iter()
+        .find(|group| group.id == group_id)
+        .ok_or_else(|| "未找到对应的群聊".to_string())?;
+      let start = since_msg_id
+        .map(|id| {
+          group
+            .messages
+            .iter()
+            .position(|message| message.id == id)
+            .map(|index| index + 1)
+            .ok_or_else(|| "未找到 since_msg_id 对应的消息".to_string())
+        })
+        .transpose()?;
+      let messages = group
+        .messages
+        .iter()
+        .skip(start.unwrap_or(0))
+        .rev()
+        .take(limit)
+        .collect::<Vec<_>>();
+      let messages = messages
+        .into_iter()
+        .rev()
+        .map(|message| group_message_json(&snapshot, message))
+        .collect::<Vec<_>>();
+      Ok(json!({ "group_id": group_id, "messages": messages }).to_string())
+    }
+    "group_send" => {
+      let group_id = required_string(args, "group_id")?;
+      let content = required_string(args, "content")?;
+      let target_members = parse_target_members(args)?;
+      let reply_to_id = args
+        .get("reply_to_id")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+      let (snapshot, message_id) = mgr
+        .send_group_message_inner(
+          &app,
+          group_id.clone(),
+          content,
+          target_members,
+          None,
+          None,
+          None,
+          reply_to_id,
+          None,
+          None,
+        )
+        .await?;
+      let status = snapshot
+        .group_chats
+        .iter()
+        .find(|group| group.id == group_id)
+        .and_then(|group| group.messages.iter().find(|message| message.id == message_id))
+        .map(|message| serde_json::to_value(message.status).unwrap_or_else(|_| json!("unknown")))
+        .unwrap_or_else(|| json!("unknown"));
+      Ok(json!({ "group_id": group_id, "message_id": message_id, "status": status }).to_string())
+    }
+    "account_status" => {
+      let snapshot = mgr.get_snapshot().await;
+      let accounts: Vec<Value> = snapshot
+        .accounts
+        .iter()
+        .map(|account| {
+          let quota = match (&account.quota_text, account.quota_percent) {
+            (None, None) => Value::Null,
+            (text, percent) => json!({ "text": text, "percent": percent }),
+          };
+          json!({
+            "id": format!("{}:{}", account.provider_id.as_str(), account.uuid),
+            "provider_id": account.provider_id,
+            "uuid": account.uuid,
+            "display_name": account.alias,
+            "login_status": serde_json::to_value(account.auth_state).unwrap_or_else(|_| json!("unknown")),
+            "quota": quota,
+          })
+        })
+        .collect();
+      Ok(json!({ "account_count": accounts.len(), "accounts": accounts }).to_string())
+    }
+    _ => Err("不是群聊 MCP 工具".to_string()),
+  }
+}
+
 pub struct LocalMcpServerRuntime {
   config: StdMutex<LocalMcpServerConfig>,
   running: AtomicBool,
@@ -848,6 +1193,7 @@ impl LocalMcpServerRuntime {
   pub async fn sync_with_config(
     self: &Arc<Self>,
     mgr: Arc<SessionManager>,
+    app: AppHandle,
     mut next_cfg: LocalMcpServerConfig,
   ) {
     let _guard = self.lifecycle_lock.lock().await;
@@ -896,9 +1242,10 @@ impl LocalMcpServerRuntime {
             match accepted {
               Ok((stream, _)) => {
                 let mgr_conn = Arc::clone(&mgr);
+                let app_conn = app.clone();
                 let tok = expected_token.clone();
                 tauri::async_runtime::spawn(async move {
-                  let _ = handle_local_mcp_http(stream, mgr_conn, &tok).await;
+                  let _ = handle_local_mcp_http(stream, mgr_conn, app_conn, &tok).await;
                 });
               }
               Err(err) => {
@@ -1040,6 +1387,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
 async fn handle_local_mcp_http(
   mut stream: TcpStream,
   mgr: Arc<SessionManager>,
+  app: AppHandle,
   expected_token: &str,
 ) -> Result<(), String> {
   let (req_line, headers, body) = read_http_request(&mut stream).await?;
@@ -1097,7 +1445,7 @@ async fn handle_local_mcp_http(
     "tools/list" => json!({
       "jsonrpc": "2.0",
       "id": id,
-      "result": { "tools": desktop_tools_to_mcp_list() }
+      "result": { "tools": local_mcp_tools_to_mcp_list() }
     }),
     "tools/call" => {
       let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -1112,12 +1460,10 @@ async fn handle_local_mcp_http(
             "isError": true
           }
         })
-      } else if let Some(policy_err) = match (classify_tool_risk(tool_name, &tool_args), cu_settings.approval_mode) {
-        (DesktopToolRisk::ReadOnly, _) => None,
-        (_, ComputerUseApprovalMode::AlwaysAsk) => Some("本地 MCP 通道处于「每次询问」安全模式，仅允许只读工具，请在叠号设置中调整权限策略后再调用。"),
-        (DesktopToolRisk::HighRisk, ComputerUseApprovalMode::AutoGuiAskShell) => Some("本地 MCP 通道当前仅允许只读与常规桌面操作，高危操作（Shell/写文件）需要开启「完全自动」模式。"),
-        _ => None,
-      } {
+      } else if let Some(policy_err) = local_mcp_policy_error(
+        local_mcp_tool_risk(tool_name, &tool_args),
+        cu_settings.approval_mode,
+      ) {
         json!({
           "jsonrpc": "2.0",
           "id": id,
@@ -1126,6 +1472,22 @@ async fn handle_local_mcp_http(
             "isError": true
           }
         })
+      } else if matches!(tool_name, "group_list" | "group_history" | "group_send" | "account_status") {
+        match execute_group_mcp_tool(tool_name, &tool_args, Arc::clone(&mgr), app.clone()).await {
+          Ok(out) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "content": [{ "type": "text", "text": out }], "isError": false }
+          }),
+          Err(err) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+              "content": [{ "type": "text", "text": err }],
+              "isError": true
+            }
+          }),
+        }
       } else {
         match crate::desktop_tools::execute_desktop_tool_with_caller(
           tool_name,
@@ -1214,10 +1576,37 @@ mod tests {
   }
 
   #[test]
-  fn desktop_tools_convert_to_mcp_schema_cleanly() {
-    let list = desktop_tools_to_mcp_list();
+  fn local_mcp_tools_include_group_schemas_without_breaking_desktop_tools() {
+    let list = local_mcp_tools_to_mcp_list();
     assert!(list.iter().any(|t| t["name"] == "desktop_browser"));
-    assert!(list.iter().any(|t| t["inputSchema"]["type"] == "object"));
+    for name in ["group_list", "group_history", "group_send", "account_status"] {
+      let tool = list.iter().find(|t| t["name"] == name).expect("group tool");
+      assert_eq!(tool["inputSchema"]["type"], "object");
+      assert!(tool["inputSchema"]["properties"].is_object());
+    }
+    let send = list.iter().find(|t| t["name"] == "group_send").unwrap();
+    assert_eq!(send["inputSchema"]["required"], json!(["group_id", "content"]));
+    assert_eq!(list.len(), desktop_tools_to_mcp_list().len() + 4);
+  }
+
+  #[test]
+  fn mcp_group_tool_permissions_follow_approval_mode() {
+    assert_eq!(local_mcp_tool_risk("group_list", &json!({})), DesktopToolRisk::ReadOnly);
+    assert_eq!(local_mcp_tool_risk("group_history", &json!({})), DesktopToolRisk::ReadOnly);
+    assert_eq!(local_mcp_tool_risk("account_status", &json!({})), DesktopToolRisk::ReadOnly);
+    assert_eq!(local_mcp_tool_risk("group_send", &json!({})), DesktopToolRisk::Gui);
+    assert!(local_mcp_policy_error(DesktopToolRisk::ReadOnly, ComputerUseApprovalMode::AlwaysAsk).is_none());
+    assert!(local_mcp_policy_error(DesktopToolRisk::Gui, ComputerUseApprovalMode::AlwaysAsk).is_some());
+    assert!(local_mcp_policy_error(DesktopToolRisk::Gui, ComputerUseApprovalMode::AutoGuiAskShell).is_none());
+    assert!(local_mcp_policy_error(DesktopToolRisk::Gui, ComputerUseApprovalMode::AutoAll).is_none());
+  }
+
+  #[test]
+  fn mcp_group_arguments_validate_required_values_without_panicking() {
+    assert!(required_string(&json!({}), "group_id").is_err());
+    assert!(required_string(&json!({"content": ""}), "content").is_err());
+    assert!(parse_target_members(&json!({"target_members": "muse:abc"})).is_err());
+    assert!(parse_target_members(&json!({"target_members": ["bad"]})).is_err());
   }
 
   #[test]
