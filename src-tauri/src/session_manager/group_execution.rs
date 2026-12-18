@@ -105,6 +105,11 @@ impl SessionManager {
     if !enabled {
       return None;
     }
+    // Linux has no protocol Cookie export yet; let Muse use its isolated WebView profile.
+    #[cfg(target_os = "linux")]
+    if member_key.provider_id.is_muse() {
+      return None;
+    }
     let await_dispatch = member_key.provider_id.is_dot() && {
       let locked = self.inner.lock().await;
       locked.store.group_chats.iter().find(|group| group.id == group_id)
