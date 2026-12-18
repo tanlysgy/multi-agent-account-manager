@@ -2191,7 +2191,11 @@ impl SessionManager {
     };
     let visible = win.is_visible().unwrap_or(false);
     let focused = win.is_focused().unwrap_or(false);
-    if visible && focused {
+    #[cfg(target_os = "linux")]
+    let should_hide = visible && focused && !win.is_minimized().unwrap_or(false);
+    #[cfg(not(target_os = "linux"))]
+    let should_hide = visible && focused;
+    if should_hide {
       let _ = win.hide();
     } else {
       let _ = win.unminimize();

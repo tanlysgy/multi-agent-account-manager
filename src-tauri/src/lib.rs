@@ -3295,6 +3295,13 @@ pub fn run() {
         #[cfg(not(windows))]
         let _ = _manager_wv.set_zoom(initial_zoom);
 
+        #[cfg(target_os = "linux")]
+        {
+          let _ = main_window.unminimize();
+          let _ = main_window.show();
+          let _ = main_window.set_focus();
+        }
+
         let app_for_resize = app.handle().clone();
         let mgr_for_resize = Arc::clone(&session_mgr);
         let resize_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
