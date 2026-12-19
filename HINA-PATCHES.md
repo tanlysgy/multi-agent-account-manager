@@ -56,3 +56,8 @@
 - **工具：** 新增 `notebook_list`、`notebook_read`、`notebook_upsert`。列表返回笔记摘要和正文字符数；读取按 ID 或精确标题返回正文；写入创建或更新笔记，并返回笔记 ID、标题、AI 笔记访问开关状态和笔记数。
 - **权限：** `notebook_list` 与 `notebook_read` 为 `ReadOnly`；`notebook_upsert` 为 `Gui`，沿用本地 MCP 的电脑控制开关和批准策略。
 - **范围：** 数据来自全局 SessionManager 笔记本快照，`notebook_upsert` 可通过 `enable_ai_access=true` 开启 AI 笔记访问；未返回账号凭证，未修改账号协议、Cookie、同步加密或前端。
+
+## 本地 MCP 账号页面刷新工具
+
+- **工具：** 新增 `account_reload`，接收必填的 `provider_id` 和 `uuid`，刷新/重建指定账号的内嵌页面，用于恢复页面 TLS 错误或卡死状态。
+- **权限与返回：** 工具权限为 `Gui`，返回 `ok`、账号标识和刷新后的账号总数，不返回凭证或页面内容。

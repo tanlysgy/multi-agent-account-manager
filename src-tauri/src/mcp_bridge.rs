@@ -839,6 +839,18 @@ fn group_mcp_tool_schemas() -> Vec<Value> {
       "inputSchema": { "type": "object", "properties": {} }
     }),
     json!({
+      "name": "account_reload",
+      "description": "刷新/重建指定账号的内嵌页面，页面 TLS 错误或卡死时恢复。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "provider_id": { "type": "string", "minLength": 1 },
+          "uuid": { "type": "string", "minLength": 1 }
+        },
+        "required": ["provider_id", "uuid"]
+      }
+    }),
+    json!({
       "name": "notebook_list",
       "description": "列出全局笔记本摘要，不返回笔记正文。",
       "inputSchema": { "type": "object", "properties": {} }
@@ -892,7 +904,7 @@ fn local_mcp_tool_risk(name: &str, args: &Value) -> DesktopToolRisk {
     "group_list" | "group_history" | "account_status" | "notebook_list" | "notebook_read" => {
       DesktopToolRisk::ReadOnly
     }
-    "group_send" | "notebook_upsert" => DesktopToolRisk::Gui,
+    "group_send" | "account_reload" | "notebook_upsert" => DesktopToolRisk::Gui,
     _ => classify_tool_risk(name, args),
   }
 }
@@ -1248,6 +1260,18 @@ async fn execute_group_mcp_tool(
         })
         .collect();
       Ok(json!({ "account_count": accounts.len(), "accounts": accounts }).to_string())
+    }
+    "account_reload" => {
+      let provider_id = required_string(args, "provider_id")?;
+      let uuid = required_string(args, "uuid")?;
+      let snapshot = mgr.reload_account(&app, &provider_id, &uuid).await?;
+      Ok(json!({
+        "ok": true,
+        "provider_id": provider_id,
+        "uuid": uuid,
+        "account_count": snapshot.accounts.len(),
+      })
+      .to_string())
     }
     "notebook_list" => {
       let snapshot = mgr.get_snapshot().await;
@@ -1664,6 +1688,7 @@ async fn handle_local_mcp_http(
           | "group_history"
           | "group_send"
           | "account_status"
+          | "account_reload"
           | "notebook_list"
           | "notebook_read"
           | "notebook_upsert"
@@ -1779,6 +1804,7 @@ mod tests {
       "group_history",
       "group_send",
       "account_status",
+      "account_reload",
       "notebook_list",
       "notebook_read",
       "notebook_upsert",
@@ -1789,9 +1815,11 @@ mod tests {
     }
     let send = list.iter().find(|t| t["name"] == "group_send").unwrap();
     assert_eq!(send["inputSchema"]["required"], json!(["group_id", "content"]));
+    let account_reload = list.iter().find(|t| t["name"] == "account_reload").unwrap();
+    assert_eq!(account_reload["inputSchema"]["required"], json!(["provider_id", "uuid"]));
     let notebook_upsert = list.iter().find(|t| t["name"] == "notebook_upsert").unwrap();
     assert_eq!(notebook_upsert["inputSchema"]["required"], json!(["title", "content"]));
-    assert_eq!(list.len(), desktop_tools_to_mcp_list().len() + 7);
+    assert_eq!(list.len(), desktop_tools_to_mcp_list().len() + 8);
   }
 
   #[test]
@@ -1825,6 +1853,7 @@ mod tests {
     assert_eq!(local_mcp_tool_risk("group_list", &json!({})), DesktopToolRisk::ReadOnly);
     assert_eq!(local_mcp_tool_risk("group_history", &json!({})), DesktopToolRisk::ReadOnly);
     assert_eq!(local_mcp_tool_risk("account_status", &json!({})), DesktopToolRisk::ReadOnly);
+    assert_eq!(local_mcp_tool_risk("account_reload", &json!({})), DesktopToolRisk::Gui);
     assert_eq!(local_mcp_tool_risk("notebook_list", &json!({})), DesktopToolRisk::ReadOnly);
     assert_eq!(local_mcp_tool_risk("notebook_read", &json!({})), DesktopToolRisk::ReadOnly);
     assert_eq!(local_mcp_tool_risk("group_send", &json!({})), DesktopToolRisk::Gui);
@@ -1838,6 +1867,8 @@ mod tests {
   #[test]
   fn mcp_group_arguments_validate_required_values_without_panicking() {
     assert!(required_string(&json!({}), "group_id").is_err());
+    assert!(required_string(&json!({}), "provider_id").is_err());
+    assert!(required_string(&json!({}), "uuid").is_err());
     assert!(required_string(&json!({"content": ""}), "content").is_err());
     assert!(parse_target_members(&json!({"target_members": "muse:abc"})).is_err());
     assert!(parse_target_members(&json!({"target_members": ["bad"]})).is_err());
