@@ -3806,6 +3806,16 @@ impl SessionManager {
           size: tauri::PhysicalSize::new(phys_size.width, phys_size.height).into(),
         });
       }
+      // Linux: set_bounds 在 GtkBox 下是 no-op，无条件把 manager 重挂进
+      // GtkFixed 铺满全窗（helper 内部同值跳过；layout cache 命中时 widget
+      // 可能还没进 Fixed 或被 group 全屏覆盖过）。manager 先 place+lower，
+      // 后面 active 账号再 place+raise 盖到右舞台上。
+      platform::place_linux_webview_in_fixed(
+        &mgr_wv,
+        "manager",
+        (0, 0, phys_size.width, phys_size.height),
+        false,
+      );
     }
 
     let auto_approve = locked.store.settings.auto_approve;
@@ -3906,6 +3916,9 @@ impl SessionManager {
               platform::apply_macos_webview_bottom_corners(&acc_wv, 19.0);
               let _ = acc_wv.show();
             }
+            // Linux: 无条件 place 进 Fixed 右舞台（manager 已先 place+lower，
+            // 账号随后 place+raise，左栏/顶栏露出，点进账号后有返回入口）。
+            platform::place_linux_webview_in_fixed(&acc_wv, &active_label, rect, true);
             platform::raise_desktop_webview_to_front(&acc_wv);
             Self::set_right_webview_input_frozen(&acc_wv, false);
           }
@@ -3959,6 +3972,8 @@ impl SessionManager {
             platform::apply_macos_webview_bottom_corners(&wv, 14.0);
             let _ = wv.show();
           }
+          // Linux: extra webview 同样无条件 place 进 Fixed（同值跳过）。
+          platform::place_linux_webview_in_fixed(&wv, &entry.webview_label, rect, true);
           platform::raise_desktop_webview_to_front(&wv);
           Self::set_right_webview_input_frozen(&wv, false);
         }

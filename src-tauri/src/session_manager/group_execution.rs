@@ -1554,6 +1554,15 @@ impl SessionManager {
       size: tauri::PhysicalSize::new(width.max(1), height.max(1)).into(),
     });
     let _ = wv.show();
+    // Linux: set_bounds 在 GtkBox 下是 no-op，把群聊成员 webview 也重挂进
+    // GtkFixed 保持全屏可见；群聊结束后 layout 会 hide，之后用户点进该账号
+    // 时 active 分支的无条件 place 会把它放回右舞台。
+    platform::place_linux_webview_in_fixed(
+      wv,
+      wv.label(),
+      (0, 0, width.max(1), height.max(1)),
+      true,
+    );
   }
 
   fn append_group_page_diag(message: &str, raw_diag: Option<&serde_json::Value>) -> String {

@@ -1889,6 +1889,99 @@ pub fn raise_desktop_webview_to_front(webview: &tauri::Webview) {
   let _ = webview;
 }
 
+/// Linux 专用：把子 webview 重挂进 GtkFixed，并按物理像素 rect 摆位。
+///
+/// 为什么必须这样做：tauri-runtime-wry 在 Linux 的 `add_child` 走
+/// `webview_builder.build_gtk(window.default_vbox())`，wry 0.57 对 GtkBox 容器
+/// 直接 `pack_start(webview, true, true, 0)`，把所有子 webview 纵向堆叠；而
+/// wry 的 `set_bounds` 仅在 `is_in_fixed_parent` 为真时才 `size_allocate` ——
+/// 该标志在 webview 创建时按容器类型一次性定死、事后重挂父容器也不会更新，
+/// 所以 GtkBox 下 `set_bounds` 是 no-op，舞台布局（左栏/顶栏 + 右舞台）永远
+/// 不生效。唯一出路是自己把 webview 搬进同一个 box 里的 GtkFixed，之后用
+/// `FixedExt::move_` / `WidgetExt::set_size_request` 驱动位置与尺寸。
+pub fn place_linux_webview_in_fixed(
+  webview: &tauri::Webview,
+  label: &str,
+  rect: (i32, i32, u32, u32),
+  raise: bool,
+) {
+  #[cfg(target_os = "linux")]
+  {
+    let label = label.to_string();
+    let _ = webview.with_webview(move |pw| {
+      use gtk::prelude::*;
+      // Linux 下 pw.inner() 返回 webkit2gtk::WebView（本质是 gtk widget）；
+      // 不写出 webkit2gtk 类型名，只经 gtk trait 方法操作。
+      let widget = pw.inner();
+      // rect 是物理像素，gtk 几何一律逻辑像素。
+      let scale = widget.scale_factor().max(1) as f64;
+      let x = (rect.0 as f64 / scale).round() as i32;
+      let y = (rect.1 as f64 / scale).round() as i32;
+      let w = ((rect.2 as f64 / scale).round() as i32).max(1);
+      let h = ((rect.3 as f64 / scale).round() as i32).max(1);
+
+      let Some(parent) = widget.parent() else {
+        return;
+      };
+      if let Some(fixed) = parent.dynamic_cast_ref::<gtk::Fixed>() {
+        // 已在 Fixed 内：仅在与目标不同时才 move/size，避免每次 layout 都
+        // queue_resize 闪烁。首次 allocation 可能还是旧值，move_ 同目标重复
+        // 调用无害。
+        let alloc = widget.allocation();
+        if alloc.x() != x || alloc.y() != y {
+          fixed.move_(&widget, x, y);
+        }
+        let (rw, rh) = widget.size_request();
+        if rw != w || rh != h {
+          widget.set_size_request(w, h);
+        }
+      } else if let Some(box_) = parent.dynamic_cast_ref::<gtk::Box>() {
+        // 在 wry 默认的 GtkBox 堆叠容器里：找 box 内已有的 Fixed，没有就新建
+        // 一个 pack 进去，然后把 webview 从 box 里 remove、put 进 Fixed。
+        let children = box_.children();
+        let fixed = children
+          .iter()
+          .find_map(|child| child.dynamic_cast_ref::<gtk::Fixed>().cloned());
+        let fixed = match fixed {
+          Some(fixed) => fixed,
+          None => {
+            let fixed = gtk::Fixed::new();
+            box_.pack_start(&fixed, true, true, 0);
+            fixed.show();
+            fixed
+          }
+        };
+        let was_visible = widget.is_visible();
+        box_.remove(&widget);
+        fixed.put(&widget, x, y);
+        // Fixed 按子 widget 的 size request 分配尺寸，不设的话只会拿到
+        // natural size，舞台尺寸不生效。
+        widget.set_size_request(w, h);
+        if was_visible {
+          widget.show_all();
+        }
+        // 只在真正重挂时打一行，避免每次 layout 刷屏。
+        eprintln!("[window] linux-fixed reparent label={label} rect={x},{y},{w}x{h}");
+      } else {
+        // 其它容器类型（如弹窗 webview）不动。
+        return;
+      }
+
+      // raise/lower 是 gdk::Window 的固有方法（gtk::prelude 已 re-export
+      // gdk::prelude，无需额外 trait import）。
+      if let Some(gdk_win) = widget.window() {
+        if raise {
+          gdk_win.raise();
+        } else {
+          gdk_win.lower();
+        }
+      }
+    });
+  }
+  #[cfg(not(target_os = "linux"))]
+  let _ = (webview, label, rect, raise);
+}
+
 #[cfg(target_os = "macos")]
 pub async fn is_macos_webview_loading(webview: &tauri::Webview) -> bool {
   let (tx, rx) = tokio::sync::oneshot::channel();
