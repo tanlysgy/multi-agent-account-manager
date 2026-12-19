@@ -76,3 +76,11 @@
 - **根因判断：** 当前最有证据的解释是动态创建窗口的首次可见状态早于 GTK/X11 原生窗口完成映射，导致 Tauri 可见状态与 X11 映射状态分离。`visible(false)` 将首次映射延到子 WebView 完成后，随后在 GTK 主线程统一呈现；最终映射结果仍需 Linux 构建环境实测确认。
 - **范围：** 仅修改 Linux 主窗口创建、GTK 仪器和 reveal 生命周期；未修改 Windows/macOS、账号协议、同步加密、额度算法、IM 或前端导航。
 - **未验证：** 本环境没有 Cargo/Rust 工具链，无法编译验证 Tauri/GTK API；需在 Linux 构建机检查 `WindowBuilder::visible(false)` 与 GTK 状态日志，并确认 X11 `IsViewable`。
+
+## Linux 主窗口映射诊断与焦点呈现（D 第二轮）
+
+- **证据：** 第一轮部署后的 GTK 日志显示 `mapped=true`，但 X11 主窗口仍为 `IsUnMapped`、`WM_STATE Iconic`；外部 `xdotool` 也无法映射。全新 app-data、第二实例和禁用 WebKit 渲染器均复现，未找到主窗口启动期的误 `hide` 或 `iconify` 路径。
+- **修改：** 主窗口创建后连接 GTK `map-event`、`unmap-event`、`window-state-event`、`configure-event`、`focus-in/out-event`，统一记录 `[window]` 日志。reveal 日志增加 GTK 标题、toplevel、GDK window state 和 X11 xid；reveal 在现有单次 `deiconify/show_all/present` 前设置 `focus_on_map`、`accept_focus` 和 `urgency_hint`。保留 `present()`，因为 reveal 没有可用的真实 X11 事件时间戳；不增加 show/present 重试。
+- **代码审查：** `tauri-plugin-single-instance`、global-shortcut、dialog、notification 和开源版 `extensions::register_plugins` 均没有 Linux 主窗口创建或隐藏逻辑；已发现的 `hide()` 目标仍是账号、预热或临时 WebView，主窗口隐藏仅来自关闭到托盘和托盘切换。
+- **依赖与范围：** Linux 增加直接 `gdkx11 = "0.18"` 依赖，使用锁文件已有的 `0.18.2`；仅修改 Linux GTK/X11 窗口仪器与 reveal，未修改账号协议、同步、额度或 IM。
+- **未验证：** 云端没有 Cargo/Rust 工具链，无法编译验证 GTK 信号和 `gdkx11::X11WindowExt::xid()` API，也未在小新部署；需在 Linux X11 环境确认事件顺序、`xid`、`gdk_state` 与 `xwininfo IsViewable` 是否一致。

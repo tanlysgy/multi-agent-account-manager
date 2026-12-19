@@ -2192,18 +2192,32 @@ impl SessionManager {
         eprintln!("[window] {reason} main=missing");
         return;
       };
-      let before_visible = win.is_visible().unwrap_or(false);
-      let before_minimized = win.is_minimized().unwrap_or(false);
+      use gdkx11::X11WindowExt;
       use gtk::prelude::*;
-      let before_gtk = win.gtk_window().ok().map(|gtk_win| {
+      let describe_gtk = |gtk_win: &gtk::ApplicationWindow| {
+        let gdk_window = gtk_win.window();
+        let gdk_state = gdk_window
+          .as_ref()
+          .map(|window| format!("{:?}", window.state()))
+          .unwrap_or_else(|| "none".to_string());
+        let xid = gdk_window.as_ref().map(|window| window.xid());
         format!(
-          "visible={} mapped={} realized={} native_window={}",
+          "title={:?} is_toplevel={} visible={} mapped={} realized={} gdk_state={} xid={xid:?}",
+          gtk_win.title(),
+          gtk_win.is_toplevel(),
           gtk_win.is_visible(),
           gtk_win.is_mapped(),
           gtk_win.is_realized(),
-          gtk_win.window().is_some()
+          gdk_state
         )
-      }).unwrap_or_else(|| "unavailable".to_string());
+      };
+      let before_visible = win.is_visible().unwrap_or(false);
+      let before_minimized = win.is_minimized().unwrap_or(false);
+      let before_gtk = win
+        .gtk_window()
+        .ok()
+        .map(|gtk_win| describe_gtk(&gtk_win))
+        .unwrap_or_else(|| "unavailable".to_string());
       eprintln!(
         "[window] {reason} reveal-before tauri_visible={before_visible} minimized={before_minimized} gtk={before_gtk}"
       );
@@ -2212,16 +2226,13 @@ impl SessionManager {
       let focus_result = win.set_focus();
       let gtk_log = match win.gtk_window() {
         Ok(gtk_win) => {
+          gtk_win.set_focus_on_map(true);
+          gtk_win.set_accept_focus(true);
+          gtk_win.set_urgency_hint(true);
           gtk_win.deiconify();
           gtk_win.show_all();
           gtk_win.present();
-          format!(
-            "visible={} mapped={} realized={} native_window={}",
-            gtk_win.is_visible(),
-            gtk_win.is_mapped(),
-            gtk_win.is_realized(),
-            gtk_win.window().is_some()
-          )
+          describe_gtk(&gtk_win)
         }
         Err(e) => format!("error:{e}"),
       };

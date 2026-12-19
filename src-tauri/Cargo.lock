@@ -3152,6 +3152,7 @@ dependencies = [
  "enigo",
  "flate2",
  "futures-util",
+ "gdkx11",
  "gtk",
  "hmac",
  "hyper-util",
