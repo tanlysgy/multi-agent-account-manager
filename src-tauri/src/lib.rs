@@ -3300,7 +3300,7 @@ pub fn run() {
                 event.size().0,
                 event.size().1
               );
-              gtk::glib::Propagation::Proceed
+              false
             });
             gtk_win.connect_focus_in_event(|gtk_win, _| {
               eprintln!("[window] focus-in-event title={:?}", gtk_win.title());
