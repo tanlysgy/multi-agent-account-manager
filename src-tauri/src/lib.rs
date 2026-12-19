@@ -3279,11 +3279,11 @@ pub fn run() {
           if let Ok(gtk_win) = main_window.gtk_window() {
             gtk_win.connect_map_event(|gtk_win, _| {
               eprintln!("[window] map-event title={:?}", gtk_win.title());
-              gtk::Inhibit(false)
+              gtk::glib::Propagation::Proceed
             });
             gtk_win.connect_unmap_event(|gtk_win, _| {
               eprintln!("[window] unmap-event title={:?}", gtk_win.title());
-              gtk::Inhibit(false)
+              gtk::glib::Propagation::Proceed
             });
             gtk_win.connect_window_state_event(|gtk_win, event| {
               eprintln!(
@@ -3291,24 +3291,24 @@ pub fn run() {
                 gtk_win.title(),
                 event.new_window_state()
               );
-              gtk::Inhibit(false)
+              gtk::glib::Propagation::Proceed
             });
             gtk_win.connect_configure_event(|gtk_win, event| {
               eprintln!(
                 "[window] configure-event title={:?} size={:?}x{:?}",
                 gtk_win.title(),
-                event.width(),
-                event.height()
+                event.size().0,
+                event.size().1
               );
-              gtk::Inhibit(false)
+              gtk::glib::Propagation::Proceed
             });
             gtk_win.connect_focus_in_event(|gtk_win, _| {
               eprintln!("[window] focus-in-event title={:?}", gtk_win.title());
-              gtk::Inhibit(false)
+              gtk::glib::Propagation::Proceed
             });
             gtk_win.connect_focus_out_event(|gtk_win, _| {
               eprintln!("[window] focus-out-event title={:?}", gtk_win.title());
-              gtk::Inhibit(false)
+              gtk::glib::Propagation::Proceed
             });
           }
           let gtk_state = main_window.gtk_window().ok().map(|gtk_win| format!(

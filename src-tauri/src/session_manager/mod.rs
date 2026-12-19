@@ -2192,7 +2192,6 @@ impl SessionManager {
         eprintln!("[window] {reason} main=missing");
         return;
       };
-      use gdkx11::X11WindowExt;
       use gtk::prelude::*;
       let describe_gtk = |gtk_win: &gtk::ApplicationWindow| {
         let gdk_window = gtk_win.window();
@@ -2200,7 +2199,7 @@ impl SessionManager {
           .as_ref()
           .map(|window| format!("{:?}", window.state()))
           .unwrap_or_else(|| "none".to_string());
-        let xid = gdk_window.as_ref().map(|window| window.xid());
+        let xid = gdk_window.as_ref().and_then(|window| window.downcast_ref::<gdkx11::X11Window>()).map(|window| window.xid());
         format!(
           "title={:?} is_toplevel={} visible={} mapped={} realized={} gdk_state={} xid={xid:?}",
           gtk_win.title(),
