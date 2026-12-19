@@ -3927,6 +3927,37 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
     const baselineHeadCount = (baselineMainText && promptHead) ? (baselineMainText.split(promptHead).length - 1) : 0;
     const busyRe = /Researching\s+\w+|Searching\s+for\b|正在搜索|正在联网搜索|正在检索|正在读取|正在解析|正在加载|正在生成|正在处理|努力思考中|努力工作中/gi;
     const baselineBodyBusyCount = ((document.body && document.body.innerText) ? (document.body.innerText.match(busyRe) || []).length : 0);
+    const collectMediaSrcs = (rootNode, maxShadowDepth = 3) => {
+      const out = new Set();
+      const visitRoot = (node, depth) => {
+        if (!node || depth > maxShadowDepth) return;
+        let elements = [];
+        try { elements = Array.from(node.querySelectorAll('img, video, audio, canvas, a, *')); } catch (_) {}
+        for (const el of elements) {
+          const tag = (el.tagName || '').toLowerCase();
+          const src = (el.currentSrc || el.src || (tag === 'a' ? el.href : '') || '').trim();
+          if (src && !/\/api\/og-metadata\//i.test(src)) out.add(src);
+          if (tag === 'canvas') {
+            const r = el.getBoundingClientRect();
+            out.add(`canvas:${el.width}x${el.height}:${Math.round(r.left)}:${Math.round(r.top)}`);
+          }
+          try {
+            const bg = getComputedStyle(el).backgroundImage || '';
+            for (const match of bg.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/gi)) {
+              const bgSrc = String(match[1] || '').trim();
+              if (bgSrc && !/\/api\/og-metadata\//i.test(bgSrc)) out.add(bgSrc);
+            }
+          } catch (_) {}
+        }
+        if (depth >= maxShadowDepth) return;
+        for (const host of elements) {
+          if (host.shadowRoot) visitRoot(host.shadowRoot, depth + 1);
+        }
+      };
+      visitRoot(rootNode, 0);
+      return out;
+    };
+    const baselineMediaSrcs = collectMediaSrcs(document);
 
     if (window.__maamNet) {
       window.__maamNet.esText = '';
@@ -3961,6 +3992,7 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
       baselineNeedleCount,
       baselineHeadCount,
       baselineBodyBusyCount,
+      baselineMediaSrcs,
       netStartSeq: (window.__maamNet && window.__maamNet.seq) || 0,
       netStartAt: Date.now(),
       startedAt: Date.now(),
@@ -3968,6 +4000,7 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
       observer: null,
       lastText: '',
       suspectedOldReply: false,
+      mediaWaitUntil: null,
       lastChangedAt: Date.now(),
     };
     try {
@@ -5023,13 +5056,22 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
         const extractMediaAfterUserTurn = () => {
           const refEl = userTurnBox || userAnchorEl || (job.lastBaselineEl && job.lastBaselineEl.isConnected ? job.lastBaselineEl : null);
           const root = searchRoot || document.body;
+          const mediaRoots = [root];
+          for (let depth = 0; depth < 3; depth++) {
+            const hosts = mediaRoots.slice().flatMap((mediaRoot) => {
+              try { return Array.from(mediaRoot.querySelectorAll('*')); } catch (_) { return []; }
+            });
+            for (const host of hosts) if (host.shadowRoot && !mediaRoots.includes(host.shadowRoot)) mediaRoots.push(host.shadowRoot);
+          }
           const items = [];
           const seen = new Set();
+          const baselineMedia = job.baselineMediaSrcs instanceof Set ? job.baselineMediaSrcs : new Set();
           const isAfterRef = (el) => {
             if (!refEl || !refEl.isConnected) return !isBaselineNode(el);
             if (el === refEl || refEl.contains(el) || el.contains(refEl)) return false;
             return Boolean(refEl.compareDocumentPosition(el) & 4);
           };
+          const isFreshMedia = (el, src) => !baselineMedia.has(src) || isAfterRef(el);
           const skipMediaEl = (el) => {
             if (!el || !el.isConnected) return true;
             if (composerBar && composerBar.contains(el)) return true;
@@ -5043,54 +5085,61 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
           const audExtRe = /\.(mp3|wav|ogg|m4a)(?:[?#]|$)/i;
           const pushItem = (kind, url, mimeType, name) => {
             if (!url || seen.has(url) || items.length >= 12) return;
+            if (/\/api\/og-metadata\//i.test(url)) return;
             if (!/^(?:https?:|data:|blob:)/i.test(url)) return;
             seen.add(url);
             items.push({ kind, url, mimeType: mimeType || null, name: name || null });
           };
           try {
-            for (const img of root.querySelectorAll('img')) {
-              if (skipMediaEl(img) || !isAfterRef(img)) continue;
+            for (const img of mediaRoots.flatMap((mediaRoot) => Array.from(mediaRoot.querySelectorAll('img')))) {
+              const rawSrc = (img.currentSrc || img.src || '').trim();
+              if (skipMediaEl(img) || !rawSrc || !isFreshMedia(img, rawSrc)) continue;
               const r = img.getBoundingClientRect();
               if (r.width < 64 && r.height < 64) continue;
               const alt = (img.getAttribute('alt') || '').trim();
               if (/avatar|头像|logo|icon/i.test(alt)) continue;
-              let src = (img.currentSrc || img.src || '').trim();
-              if (!src) continue;
-              if (src.startsWith('blob:') && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+              let src = rawSrc;
+              if (/^(?:blob:|https?:)/i.test(src) && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
                 try {
-                  const maxSide = 1600;
-                  const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
-                  const w = Math.max(1, Math.round(img.naturalWidth * scale));
-                  const h = Math.max(1, Math.round(img.naturalHeight * scale));
-                  const c = document.createElement('canvas');
-                  c.width = w;
-                  c.height = h;
-                  const ctx = c.getContext('2d');
-                  if (ctx) {
-                    ctx.drawImage(img, 0, 0, w, h);
-                    src = (w * h > 800000) ? c.toDataURL('image/jpeg', 0.92) : c.toDataURL('image/png');
+                  if (/^blob:/i.test(src) || new URL(src, location.href).origin === location.origin) {
+                    const maxSide = 1600;
+                    const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+                    const w = Math.max(1, Math.round(img.naturalWidth * scale));
+                    const h = Math.max(1, Math.round(img.naturalHeight * scale));
+                    const c = document.createElement('canvas');
+                    c.width = w;
+                    c.height = h;
+                    const ctx = c.getContext('2d');
+                    if (ctx) {
+                      ctx.drawImage(img, 0, 0, w, h);
+                      src = (w * h > 800000) ? c.toDataURL('image/jpeg', 0.92) : c.toDataURL('image/png');
+                    }
                   }
                 } catch (_) {}
               }
+              if (!src) continue;
               if (src.startsWith('blob:')) continue;
               pushItem('image', src, null, alt || null);
             }
-            for (const vid of root.querySelectorAll('video')) {
-              if (skipMediaEl(vid) || !isAfterRef(vid)) continue;
+            for (const vid of mediaRoots.flatMap((mediaRoot) => Array.from(mediaRoot.querySelectorAll('video')))) {
+              const rawSrc = (vid.currentSrc || vid.src || '').trim();
+              if (skipMediaEl(vid) || !rawSrc || !isFreshMedia(vid, rawSrc)) continue;
               const srcEl = vid.querySelector('source');
               const src = (vid.currentSrc || vid.src || (srcEl && srcEl.src) || '').trim();
               if (!src || src.startsWith('blob:')) continue;
               pushItem('video', src, (srcEl && srcEl.getAttribute('type')) || 'video/mp4', null);
             }
-            for (const aud of root.querySelectorAll('audio')) {
-              if (skipMediaEl(aud) || !isAfterRef(aud)) continue;
+            for (const aud of mediaRoots.flatMap((mediaRoot) => Array.from(mediaRoot.querySelectorAll('audio')))) {
+              const rawSrc = (aud.currentSrc || aud.src || '').trim();
+              if (skipMediaEl(aud) || !rawSrc || !isFreshMedia(aud, rawSrc)) continue;
               const srcEl = aud.querySelector('source');
               const src = (aud.currentSrc || aud.src || (srcEl && srcEl.src) || '').trim();
               if (!src || src.startsWith('blob:')) continue;
               pushItem('audio', src, (srcEl && srcEl.getAttribute('type')) || 'audio/mpeg', null);
             }
-            for (const a of root.querySelectorAll('a[href]')) {
-              if (skipMediaEl(a) || !isAfterRef(a)) continue;
+            for (const a of mediaRoots.flatMap((mediaRoot) => Array.from(mediaRoot.querySelectorAll('a[href]')))) {
+              const rawHref = (a.href || '').trim();
+              if (skipMediaEl(a) || !rawHref || !isFreshMedia(a, rawHref)) continue;
               const href = (a.href || '').trim();
               if (!href || href.startsWith('blob:') || !/^https?:/i.test(href)) continue;
               const dlName = (a.getAttribute('download') || '').trim();
@@ -5110,10 +5159,32 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
                       : 'file';
               pushItem(kind, href, null, label ? label.slice(0, 120) : null);
             }
+            for (const canvas of mediaRoots.flatMap((mediaRoot) => Array.from(mediaRoot.querySelectorAll('canvas')))) {
+              if (skipMediaEl(canvas)) continue;
+              const r = canvas.getBoundingClientRect();
+              const sig = `canvas:${canvas.width}x${canvas.height}:${Math.round(r.left)}:${Math.round(r.top)}`;
+              if (r.width < 64 || r.height < 64 || !isFreshMedia(canvas, sig)) continue;
+              try { pushItem('image', canvas.toDataURL('image/png'), 'image/png', null); } catch (_) {}
+            }
+            for (const el of mediaRoots.flatMap((mediaRoot) => Array.from(mediaRoot.querySelectorAll('*')))) {
+              if (skipMediaEl(el)) continue;
+              try {
+                const bg = getComputedStyle(el).backgroundImage || '';
+                for (const match of bg.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/gi)) {
+                  const bgSrc = String(match[1] || '').trim();
+                  if (bgSrc && isFreshMedia(el, bgSrc)) pushItem('image', bgSrc, null, null);
+                }
+              } catch (_) {}
+            }
           } catch (_) {}
           return items;
         };
         const media = extractMediaAfterUserTurn();
+        const mediaSoonRe = /图片|图像|照片|截图|附件|文件|画布|媒体|image|photo|screenshot|attachment|file|canvas|media/i;
+        if (!media.length && mediaSoonRe.test(job.lastText || '')) {
+          if (!job.mediaWaitUntil) job.mediaWaitUntil = now + 3500;
+          if (now < job.mediaWaitUntil) return JSON.stringify({ state: 'streaming', text: job.lastText, transient: true });
+        }
         cleanupJob();
         return JSON.stringify({ state: 'done', text: job.lastText, media });
       }

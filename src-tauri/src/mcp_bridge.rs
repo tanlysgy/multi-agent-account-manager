@@ -805,7 +805,7 @@ fn group_mcp_tool_schemas() -> Vec<Value> {
     }),
     json!({
       "name": "group_history",
-      "description": "读取指定群聊的最近消息；附件只返回引用和文件名。",
+      "description": "读取指定群聊的最近消息；附件返回 HTTP(S) URL、缓存本地路径（如可用）和文件元数据。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -988,6 +988,7 @@ fn group_member_json(
 fn group_message_json(
   snapshot: &crate::session_manager::ManagerSnapshot,
   message: &crate::storage::GroupChatMessage,
+  cache_dir: Option<&std::path::Path>,
 ) -> Value {
   let sender = message.sender.as_ref().map(|key| {
     let mut value = account_key_json(key);
@@ -996,19 +997,41 @@ fn group_message_json(
     }
     value
   });
-  group_message_json_with_sender(message, sender)
+  group_message_json_with_sender(message, sender, cache_dir)
 }
 
-fn group_message_json_with_sender(message: &crate::storage::GroupChatMessage, sender: Option<Value>) -> Value {
+fn group_message_json_with_sender(
+  message: &crate::storage::GroupChatMessage,
+  sender: Option<Value>,
+  cache_dir: Option<&std::path::Path>,
+) -> Value {
   let attachments: Vec<Value> = message
     .media
     .iter()
     .map(|media| {
+      let url = media
+        .url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| media.url.trim().strip_prefix("https://"))
+        .map(|_| media.url.trim().to_string());
+      let local_path = media.local_path.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(|path| {
+        let path_buf = std::path::Path::new(path);
+        if path_buf.is_absolute() {
+          path.to_string()
+        } else if let Some(dir) = cache_dir {
+          dir.join(path_buf).to_string_lossy().into_owned()
+        } else {
+          path.to_string()
+        }
+      });
       json!({
         "kind": media.kind,
         "filename": media.name,
         "mime_type": media.mime_type,
         "size_bytes": media.size_bytes,
+        "url": url,
+        "local_path": local_path,
       })
     })
     .collect();
@@ -1199,10 +1222,11 @@ async fn execute_group_mcp_tool(
         .rev()
         .take(limit)
         .collect::<Vec<_>>();
+      let cache_dir = mgr.app_data_dir().await.join("media_cache");
       let messages = messages
         .into_iter()
         .rev()
-        .map(|message| group_message_json(&snapshot, message))
+        .map(|message| group_message_json(&snapshot, message, Some(&cache_dir)))
         .collect::<Vec<_>>();
       Ok(json!({ "group_id": group_id, "messages": messages }).to_string())
     }
@@ -1844,8 +1868,45 @@ mod tests {
       reply_to_id: None,
       task: None,
     };
-    let value = group_message_json_with_sender(&message, None);
+    let value = group_message_json_with_sender(&message, None, None);
     assert_eq!(value["error"], json!("页面未找到输入框"));
+  }
+
+  #[test]
+  fn group_history_attachment_exposes_http_url_and_absolute_cache_path() {
+    let message = crate::storage::GroupChatMessage {
+      id: "msg-media".to_string(),
+      role: "assistant".to_string(),
+      sender: None,
+      sender_name: "成员".to_string(),
+      content: "见图".to_string(),
+      created_at_ms: 1,
+      status: crate::storage::GroupReplyStatus::Done,
+      targets: Vec::new(),
+      error: None,
+      stage_label: None,
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: vec![crate::storage::GroupMediaAttachment {
+        kind: "image".to_string(),
+        url: "https://example.com/image.png?x=1".to_string(),
+        mime_type: Some("image/png".to_string()),
+        name: Some("image.png".to_string()),
+        local_path: Some("cached.png".to_string()),
+        text_preview: None,
+        size_bytes: Some(12),
+        sync_blob_sha256: None,
+      }],
+      pending_approval: None,
+      remote_id: None,
+      note_actions: Vec::new(),
+      reply_to_id: None,
+      task: None,
+    };
+    let cache_dir = std::path::Path::new("/tmp/diehao-media-cache");
+    let value = group_message_json_with_sender(&message, None, Some(cache_dir));
+    assert_eq!(value["attachments"][0]["url"], json!("https://example.com/image.png?x=1"));
+    assert_eq!(value["attachments"][0]["local_path"], json!("/tmp/diehao-media-cache/cached.png"));
   }
 
   #[test]
