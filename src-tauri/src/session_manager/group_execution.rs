@@ -1554,6 +1554,8 @@ impl SessionManager {
       size: tauri::PhysicalSize::new(width.max(1), height.max(1)).into(),
     });
     let _ = wv.show();
+    // Linux: 给成员 webview 抢焦点，避免后续 JS 触发（Enter/按钮）落在无焦点页面上；失败忽略。
+    let _ = wv.set_focus();
     // Linux: set_bounds 在 GtkBox 下是 no-op，把群聊成员 webview 也重挂进
     // GtkFixed 保持全屏可见；群聊结束后 layout 会 hide，之后用户点进该账号
     // 时 active 分支的无条件 place 会把它放回右舞台。
@@ -1582,9 +1584,15 @@ impl SessionManager {
         safe.insert(key.to_string(), serde_json::Value::String(value.to_string()));
       }
     }
-    for key in ["viewport_width", "viewport_height", "composer_text_length"] {
+    for key in ["viewport_width", "viewport_height", "composer_text_length", "submit_attempts", "composer_before_length"] {
       if let Some(value) = diag.get(key).and_then(|value| value.as_u64()) {
         safe.insert(key.to_string(), serde_json::Value::Number(value.into()));
+      }
+    }
+    for key in ["last_trigger", "dispatch_reason"] {
+      if let Some(value) = diag.get(key).and_then(|value| value.as_str()) {
+        let trimmed: String = value.chars().take(64).collect();
+        safe.insert(key.to_string(), serde_json::Value::String(trimmed));
       }
     }
     for key in ["composer_tag", "composer_type", "send_button_selector"] {
@@ -2000,15 +2008,21 @@ impl SessionManager {
             .unwrap_or(false);
           send_res_opt = Some(send_res);
           if dispatch_pending {
-            // build_group_send_js continues its three browser-side submit attempts
-            // after returning; give the 450ms retry cadence time to settle before
-            // starting the response poll.
-            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            // build_group_send_js continues its browser-side submit retry loop
+            // (up to ~10s) after returning; give it ~3s to land the send before
+            // starting the response poll, so the poll's stillUnsent window isn't
+            // eaten by the retry loop.
+            tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
           }
           break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
       }
+      // Linux: manager webview set_focus() would steal focus from the member
+      // webview whose browser-side submit retry loop (~10s) needs the member page
+      // focused to receive Enter/button events; skip the refocus on Linux and
+      // leave it to the user (or the post-poll layout) to switch back.
+      #[cfg(not(target_os = "linux"))]
       {
         let should_refocus_manager = {
           let locked = self.inner.lock().await;

@@ -3611,6 +3611,8 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
           ? (composerEl.getAttribute('type') || composerEl.getAttribute('contenteditable') || composerEl.getAttribute('role') || '')
           : '',
         composer_text_length: composerTextLength,
+        composer_before_length: (window.__maamGroupJobs && window.__maamGroupJobs[jobId]
+          && Number(window.__maamGroupJobs[jobId].composerBeforeLength)) || 0,
         send_button_selector: sendInfo && sendInfo.selector ? String(sendInfo.selector) : '',
         send_button_disabled: sendInfo && sendInfo.button
           ? Boolean(sendInfo.button.disabled || sendInfo.button.getAttribute('aria-disabled') === 'true')
@@ -4036,19 +4038,46 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
         composer.dispatchEvent(new Event('input', { bubbles: true }));
       }
     };
+    const composerTextRaw = () => (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT')
+      ? String(composer.value || '')
+      : String(composer.innerText || composer.textContent || '');
+    const setComposerValueRaw = (value) => {
+      const tracker = composer._valueTracker;
+      if (tracker && typeof tracker.setValue === 'function') {
+        try { tracker.setValue(''); } catch (_) {}
+      }
+      const proto = composer.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && typeof desc.set === 'function') {
+        desc.set.call(composer, value);
+      } else {
+        composer.value = value;
+      }
+    };
+    const clearComposer = () => {
+      if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
+        setComposerValueRaw('');
+      } else {
+        try {
+          const sel = window.getSelection();
+          if (sel) {
+            sel.removeAllRanges();
+            const range = document.createRange();
+            range.selectNodeContents(composer);
+            sel.addRange(range);
+          }
+          if (!document.execCommand('delete')) {
+            composer.textContent = '';
+          }
+        } catch (_) {
+          try { composer.textContent = ''; } catch (_) {}
+        }
+      }
+      dispatchComposerInputEvents();
+    };
     const syncInputValue = () => {
       if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
-        const tracker = composer._valueTracker;
-        if (tracker && typeof tracker.setValue === 'function') {
-          try { tracker.setValue(''); } catch (_) {}
-        }
-        const proto = composer.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-        if (desc && typeof desc.set === 'function') {
-          desc.set.call(composer, promptText);
-        } else {
-          composer.value = promptText;
-        }
+        setComposerValueRaw(promptText);
         dispatchComposerInputEvents();
         composer.dispatchEvent(new Event('change', { bubbles: true }));
       } else {
@@ -4068,7 +4097,15 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
         dispatchComposerInputEvents();
       }
     };
+    // 填入前先清残留草稿，避免上一轮残留导致 composer 长度异常或提交内容拼接。
+    jobRec.composerBeforeLength = composerTextRaw().trim().length;
+    clearComposer();
     syncInputValue();
+    // 填后校验 trim 相等；不等（框架吞掉首次 input/受控回写）则清空重填一次。
+    if (composerTextRaw().trim() !== promptText.trim()) {
+      clearComposer();
+      syncInputValue();
+    }
 
     const isApprovalButton = (b) => {
       if (!b || !b.closest) return false;
@@ -4085,7 +4122,9 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
       return true;
     };
 
-    const findSendBtn = (allowDisabled = false, allowSvgFallback = true) => {
+    // 就近优先打分选发送按钮：不再取 DOM 顺序第一个 aria-label 含「发送」的按钮，
+    // 避免命中旁聊/其它面板的发送按钮（实测 send_button_selector=button[aria-label*="发送"] 间歇失败嫌疑）。
+    const findSendBtn = (allowDisabled = false) => {
       const scopes = [];
       const form = composer.closest('form');
       if (form) scopes.push(form);
@@ -4094,86 +4133,79 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
         if (!scopes.includes(cur)) scopes.push(cur);
         cur = cur.parentElement;
       }
+      const compRect = composer.getBoundingClientRect();
+      const labelOf = (b) => ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+      const seen = new Set();
+      const candidates = [];
+      const addCandidate = (b, selector) => {
+        if (!b || seen.has(b)) return;
+        if (!isUsableSendBtn(b, allowDisabled)) return;
+        seen.add(b);
+        candidates.push({ button: b, selector });
+      };
       const adapterSendSels = Array.isArray(adapter.sendButtonSelectors) ? adapter.sendButtonSelectors : [];
       for (const sel of adapterSendSels) {
         if (!sel) continue;
-        for (const scope of scopes) {
-          try {
-            const btns = Array.from(scope.querySelectorAll(sel));
-            for (const b of btns) {
-              if (isUsableSendBtn(b, allowDisabled)) return { button: b, selector: sel };
-            }
-          } catch (_) {}
-        }
-        try {
-          const globalBtns = Array.from(document.querySelectorAll(sel));
-          for (const b of globalBtns) {
-            if (isUsableSendBtn(b, allowDisabled)) return { button: b, selector: sel };
-          }
-        } catch (_) {}
+        let list = [];
+        try { list = Array.from(document.querySelectorAll(sel)); } catch (_) { list = []; }
+        for (const b of list) addCandidate(b, sel);
       }
+      const nearButtons = [];
       for (const scope of scopes) {
-        const btns = Array.from(scope.querySelectorAll('button, [role="button"]'));
-        for (const b of btns) {
+        try { nearButtons.push(...Array.from(scope.querySelectorAll('button, [role="button"]'))); } catch (_) {}
+      }
+      for (const b of nearButtons) {
+        if (!isUsableSendBtn(b, allowDisabled)) continue;
+        const label = labelOf(b);
+        if (b.getAttribute('type') === 'submit' || /send|submit|发送|提交|提问/.test(label)) {
+          addCandidate(b, b.getAttribute('type') === 'submit' ? 'button[type="submit"]' : 'button, [role="button"]');
+        }
+      }
+      // SVG 图标兜底候选（无 aria-label 的站点）：低分入围，就近打分仍可胜出。
+      if (composerBar) {
+        for (const b of Array.from(composerBar.querySelectorAll('button, [role="button"]'))) {
           if (!isUsableSendBtn(b, allowDisabled)) continue;
-          const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
-          if (b.getAttribute('type') === 'submit' || /send|submit|发送|提交|提问/.test(label)) {
-            return { button: b, selector: b.getAttribute('type') === 'submit' ? 'button[type="submit"]' : 'button, [role="button"]' };
-          }
+          const label = labelOf(b);
+          if (/plus|add|新建|历史/.test(label)) continue;
+          if (b.querySelector('svg')) addCandidate(b, 'svg send fallback');
         }
       }
-      if (allowSvgFallback) {
-        let near = composer.closest('form');
-        if (!near) {
-          let cur = composer.parentElement;
-          for (let d = 0; cur && cur !== document.body && d < 5; d++) {
-            const btnCount = cur.querySelectorAll('button, [role="button"]').length;
-            if (btnCount > 0 && btnCount <= 12) {
-              near = cur;
-            } else if (btnCount > 12) {
-              break;
-            }
-            cur = cur.parentElement;
-          }
-          if (!near) near = composer.parentElement?.parentElement || composer.parentElement;
-        }
-        if (near) {
-          const btns = Array.from(near.querySelectorAll('button, [role="button"]')).filter((b) => {
-            if (!isUsableSendBtn(b, allowDisabled)) return false;
-            const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
-            if (/plus|add|新建|历史/.test(label)) return false;
-            return Boolean(b.querySelector('svg'));
-          });
-          if (btns.length > 0) return { button: btns[btns.length - 1], selector: 'svg send fallback' };
-        }
+      const viewportH = window.innerHeight || document.documentElement.clientHeight || 0;
+      const viewportW = window.innerWidth || document.documentElement.clientWidth || 0;
+      const exactSendRe = /^(?:发送消息|发送|send message|send)$/i;
+      const scored = [];
+      for (const cand of candidates) {
+        const b = cand.button;
+        let score = 0;
+        const r = b.getBoundingClientRect();
+        const dx = Math.max(0, Math.max(compRect.left - r.right, r.left - compRect.right));
+        const dy = Math.max(0, Math.max(compRect.top - r.bottom, r.top - compRect.bottom));
+        score -= Math.sqrt(dx * dx + dy * dy) * 0.5;
+        if (composerBar && composerBar.contains(b)) score += 200;
+        if (form && form.contains(b)) score += 150;
+        const ariaLabel = (b.getAttribute('aria-label') || '').trim();
+        if (exactSendRe.test(ariaLabel)) score += 120;
+        if (r.left < viewportW && r.right > 0 && r.top < viewportH && r.bottom > 0) score += 80;
+        const disabled = Boolean(b.disabled || b.getAttribute('aria-disabled') === 'true');
+        if (disabled) score -= 100;
+        if (cand.selector === 'svg send fallback') score -= 50;
+        scored.push({ button: b, selector: cand.selector, score, disabled });
       }
-      return null;
+      scored.sort((a, b) => b.score - a.score);
+      const enabled = scored.find((c) => !c.disabled);
+      const pick = enabled || (allowDisabled ? scored[0] : null);
+      return pick ? { button: pick.button, selector: pick.selector } : null;
     };
 
-    const waitForEnabledSendButton = () => new Promise((resolve) => {
-      const startedAt = Date.now();
-      const check = () => {
-        const info = findSendBtn(true);
-        if (info) {
-          jobRec.sendInfo = info;
-          const disabled = Boolean(info.button.disabled || info.button.getAttribute('aria-disabled') === 'true');
-          if (!disabled) {
-            resolve(info);
-            return;
-          }
-        }
-        if (Date.now() - startedAt >= 3000) {
-          resolve(null);
-          return;
-        }
-        setTimeout(check, 100);
-      };
-      check();
-    });
-
     const dispatchEnter = () => {
+      try { composer.focus(); } catch (_) {}
       try {
-        composer.focus();
+        if ((composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') && typeof composer.setSelectionRange === 'function') {
+          const len = String(composer.value || '').length;
+          composer.setSelectionRange(len, len);
+        }
+      } catch (_) {}
+      try {
         ['keydown', 'keypress', 'keyup'].forEach((evType) => {
           composer.dispatchEvent(new KeyboardEvent(evType, {
             key: 'Enter',
@@ -4182,6 +4214,7 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
             which: 13,
             bubbles: true,
             cancelable: true,
+            composed: true,
           }));
         });
       } catch (_) {}
@@ -4190,58 +4223,124 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
     const composerText = () => (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT')
       ? String(composer.value || '').trim()
       : String(composer.innerText || composer.textContent || '').trim();
-    const dispatchConfirmed = () => {
-      if (!composerText()) return true;
+    const promptNorm = promptText.trim();
+    const composerStillHoldsPrompt = () => promptNorm.length > 0 && composerText() === promptNorm;
+    const hasNewUserTurnWithPrompt = () => {
       try {
-        const current = collectBaseline();
-        if (current.texts.length > baselineBlocks.length) return true;
+        const mainText = getCleanMainText();
+        if (promptNeedle && promptNeedle.length >= 8 && mainText.split(promptNeedle).length - 1 > (jobRec.baselineNeedleCount || 0)) return true;
+        if (promptHead && promptHead.length >= 8 && mainText.split(promptHead).length - 1 > (jobRec.baselineHeadCount || 0)) return true;
+        if (endMarker && mainText.split(endMarker).length - 1 > (jobRec.baselineMarkerCount || 0)) return true;
       } catch (_) {}
-      const bodyText = (document.body && document.body.innerText) || '';
-      const busyCount = (bodyText.match(busyRe) || []).length;
-      if (busyCount > baselineBodyBusyCount) return true;
-      const net = window.__maamNet;
-      return Boolean(net && Array.isArray(net.entries) && net.entries.some((e) =>
-        e && e.id > (jobRec.netStartSeq || 0) && e.method === 'POST'
-      ));
+      return false;
     };
-    let submitClicked = false;
-    const trySubmit = async (attempt) => {
+    // 强确认判据：仅以下任一算已发出——(i) composer 文本已清空（或不再等于 prompt 且长度 <20）；
+    // (ii) 出现包含 promptNeedle/promptHead 的新用户回合节点；(iii) composer 已清空且 netStartSeq 之后有 POST。
+    // 删除旧弱信号（baseline 块数增长、busy 增长、单独 POST）：长文本填入导致虚拟列表
+    // 重渲染增长时旧判据会在首次点击前就误判已发出，一次都不点（实测间歇失败首要嫌疑）。
+    const dispatchConfirmedStrong = () => {
+      const currentText = composerText();
+      // composer 清空只在至少触发过一次后才算已发出；触发前被框架受控回写清空
+      // 不是发送成功，循环里会重新填入（见 runSubmitLoop）。
+      const composerCleared = (jobRec.submitAttempts || 0) > 0 && (currentText.length === 0
+        || (currentText !== promptNorm && currentText.length < 20));
+      if (composerCleared) {
+        const net = window.__maamNet;
+        const hasPost = Boolean(net && Array.isArray(net.entries) && net.entries.some((e) =>
+          e && e.id > (jobRec.netStartSeq || 0) && e.method === 'POST'
+        ));
+        jobRec.dispatchReason = hasPost ? 'composer_cleared_post' : 'composer_cleared';
+        return true;
+      }
+      if (hasNewUserTurnWithPrompt()) {
+        jobRec.dispatchReason = 'new_user_turn';
+        return true;
+      }
+      return false;
+    };
+    const clickSendBtn = (btn) => {
+      try { btn.scrollIntoView({ block: 'nearest' }); } catch (_) {}
+      try { composer.focus(); } catch (_) {}
       try {
-        if (submitClicked || dispatchConfirmed()) {
+        const r = btn.getBoundingClientRect();
+        const opts = {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          button: 0,
+          clientX: r.left + r.width / 2,
+          clientY: r.top + r.height / 2,
+        };
+        try { btn.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch (_) {}
+        try { btn.dispatchEvent(new MouseEvent('mousedown', opts)); } catch (_) {}
+        try { btn.dispatchEvent(new PointerEvent('pointerup', opts)); } catch (_) {}
+        try { btn.dispatchEvent(new MouseEvent('mouseup', opts)); } catch (_) {}
+      } catch (_) {}
+      try { btn.click(); } catch (_) {}
+    };
+    // 安全重试循环：只要 composer 文本仍与 promptText 全等（trim 后）就说明没发出，
+    // 可安全重复触发（已发出时 composer 会清空，重复点击/Enter 对空框无副作用）。
+    // 至多约 10 秒、间隔约 600ms，轮换 发送按钮→Enter→form requestSubmit，每轮重新 findSendBtn；
+    // composer 不再全等或强确认成立即停（旧机制三路各只试一次、总窗口约 1.4 秒，按钮晚启用就永久失败）。
+    const runSubmitLoop = async () => {
+      const startedAt = Date.now();
+      jobRec.submitAttempts = 0;
+      jobRec.lastTrigger = 'none';
+      const rotation = ['button', 'enter', 'form'];
+      let rotationIdx = 0;
+      let refilled = false;
+      while (Date.now() - startedAt < 10000) {
+        if (dispatchConfirmedStrong()) {
           jobRec.dispatchConfirmed = true;
           return;
         }
-        submitClicked = true;
-        if (attempt === 0) {
-          const sendInfo = await waitForEnabledSendButton();
-          if (sendInfo && sendInfo.button && !sendInfo.button.disabled && sendInfo.button.getAttribute('aria-disabled') !== 'true' && !dispatchConfirmed()) {
-            composer.focus();
-            sendInfo.button.click();
+        if (!composerStillHoldsPrompt()) {
+          // 触发前 composer 被框架回写清空：重填一次再继续；触发后变化则停。
+          if ((jobRec.submitAttempts || 0) === 0 && !refilled && composerText().length < 20) {
+            refilled = true;
+            syncInputValue();
+            if (composerStillHoldsPrompt()) {
+              await new Promise((resolve) => setTimeout(resolve, 300));
+              continue;
+            }
           }
-        } else if (attempt === 1) {
+          if (!jobRec.dispatchReason) jobRec.dispatchReason = 'composer_changed';
+          return;
+        }
+        const mode = rotation[rotationIdx % 3];
+        rotationIdx += 1;
+        if (mode === 'button') {
+          const info = findSendBtn(true);
+          const btn = info && info.button;
+          const disabled = Boolean(btn && (btn.disabled || btn.getAttribute('aria-disabled') === 'true'));
+          if (btn && !disabled) {
+            jobRec.submitAttempts += 1;
+            jobRec.lastTrigger = 'button';
+            clickSendBtn(btn);
+          } else {
+            jobRec.lastTrigger = 'none';
+          }
+        } else if (mode === 'enter') {
+          jobRec.submitAttempts += 1;
+          jobRec.lastTrigger = 'enter';
           dispatchEnter();
         } else {
           const form = composer.closest('form');
           if (form && typeof form.requestSubmit === 'function') {
+            jobRec.submitAttempts += 1;
+            jobRec.lastTrigger = 'form';
             form.requestSubmit();
+          } else {
+            jobRec.lastTrigger = 'none';
           }
         }
-        setTimeout(() => {
-          submitClicked = false;
-          if (dispatchConfirmed()) {
-            jobRec.dispatchConfirmed = true;
-          } else if (attempt < 2) {
-            trySubmit(attempt + 1);
-          }
-        }, 450);
-      } catch (_) {
-        submitClicked = false;
-        if (attempt < 2) setTimeout(() => trySubmit(attempt + 1), 450);
+        await new Promise((resolve) => setTimeout(resolve, 600));
       }
+      jobRec.dispatchReason = jobRec.dispatchReason || 'loop_exhausted';
     };
 
     Promise.resolve().then(() => {
-      setTimeout(() => trySubmit(0), 60);
+      setTimeout(() => { runSubmitLoop(); }, 60);
     });
 
     return JSON.stringify({ ok: true, dispatchPending: true });
@@ -5333,6 +5432,10 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
           ? (activeComposer.getAttribute('type') || activeComposer.getAttribute('contenteditable') || activeComposer.getAttribute('role') || '')
           : '',
         composer_text_length: composerTextLength,
+        submit_attempts: Number(job.submitAttempts) || 0,
+        last_trigger: typeof job.lastTrigger === 'string' ? job.lastTrigger.slice(0, 32) : '',
+        dispatch_reason: typeof job.dispatchReason === 'string' ? job.dispatchReason.slice(0, 64) : '',
+        composer_before_length: Number(job.composerBeforeLength) || 0,
         send_button_selector: sendInfo ? String(sendInfo.selector || '') : '',
         send_button_disabled: sendInfo && sendInfo.button
           ? Boolean(sendInfo.button.disabled || sendInfo.button.getAttribute('aria-disabled') === 'true')
