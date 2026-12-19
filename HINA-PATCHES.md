@@ -61,3 +61,18 @@
 
 - **工具：** 新增 `account_reload`，接收必填的 `provider_id` 和 `uuid`，刷新/重建指定账号的内嵌页面，用于恢复页面 TLS 错误或卡死状态。
 - **权限与返回：** 工具权限为 `Gui`，返回 `ok`、账号标识和刷新后的账号总数，不返回凭证或页面内容。
+
+## 群聊生成媒体同步（C）
+
+- **诊断：** 发送脚本在创建群聊任务时记录 `baselineMediaSrcs`。轮询收集媒体时同时使用发送前来源集合和用户回合后的 DOM 顺序判断新媒体，避免仅依赖 `isAfterRef` 漏掉异步生成、复用节点或 shadow DOM 中的附件。
+- **修改：** 处理三层以内的浅 shadow root，支持 `img/video/audio/a/canvas` 和可解析的 CSS background image；同源和 blob 图片在浏览器允许时通过 canvas 转成 data URL；过滤 `/api/og-metadata/` 预览图。回复文本提到图片、附件、文件、canvas 或对应英文词时，结束前最多等待 3.5 秒让媒体节点落地。
+- **MCP：** `group_history` 附件返回 HTTP(S) `url`；缓存文件名会结合 `app_data_dir/media_cache` 展开为绝对 `local_path`，绝对路径输入保持原值。新增 URL 和路径序列化单元测试。
+- **范围：** 只改群聊网页媒体同步、MCP 群历史附件输出和测试；未返回 data URL 以外的凭据或页面认证信息。
+
+## Linux 主窗口映射诊断与修复（D）
+
+- **证据：** 既有日志显示 Tauri 的 `show/unminimize/focus` 返回成功且 `visible=true`，X11 仍保持 `IsUnMapped`；审计发现 `wv.hide()` 只隐藏账号、预热或临时 WebView，没有启动路径调用主窗口 `hide`。因此问题集中在主窗口默认可见和首次 GTK/X11 映射时序。
+- **修改：** Linux 主窗口 builder 显式以 `visible(false)` 创建，在 manager WebView 挂载后再调用一次 Linux 主线程 reveal。创建、manager 挂载、reveal 前后均记录 GTK `visible/mapped/realized/native_window` 与 Tauri visible/minimized 状态；reveal 使用一次明确的 GTK `deiconify/show_all/present`，移除无证据支持的重复定时 show/present。
+- **根因判断：** 当前最有证据的解释是动态创建窗口的首次可见状态早于 GTK/X11 原生窗口完成映射，导致 Tauri 可见状态与 X11 映射状态分离。`visible(false)` 将首次映射延到子 WebView 完成后，随后在 GTK 主线程统一呈现；最终映射结果仍需 Linux 构建环境实测确认。
+- **范围：** 仅修改 Linux 主窗口创建、GTK 仪器和 reveal 生命周期；未修改 Windows/macOS、账号协议、同步加密、额度算法、IM 或前端导航。
+- **未验证：** 本环境没有 Cargo/Rust 工具链，无法编译验证 Tauri/GTK API；需在 Linux 构建机检查 `WindowBuilder::visible(false)` 与 GTK 状态日志，并确认 X11 `IsViewable`。

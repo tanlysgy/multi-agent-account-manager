@@ -3270,7 +3270,21 @@ pub fn run() {
           .hidden_title(true);
         #[cfg(windows)]
         let main_window_builder = main_window_builder.decorations(false);
+        #[cfg(target_os = "linux")]
+        let main_window_builder = main_window_builder.visible(false);
         let main_window = main_window_builder.build()?;
+        #[cfg(target_os = "linux")]
+        {
+          use gtk::prelude::*;
+          let gtk_state = main_window.gtk_window().ok().map(|gtk_win| format!(
+            "visible={} mapped={} realized={} native_window={}",
+            gtk_win.is_visible(),
+            gtk_win.is_mapped(),
+            gtk_win.is_realized(),
+            gtk_win.window().is_some()
+          )).unwrap_or_else(|| "unavailable".to_string());
+          eprintln!("[window] main-created tauri_visible={} gtk={gtk_state}", main_window.is_visible().unwrap_or(false));
+        }
         let initial_zoom = session_mgr.ui_zoom_factor();
         #[cfg(target_os = "macos")]
         platform::position_macos_traffic_lights(
@@ -3293,6 +3307,18 @@ pub fn run() {
           tauri::LogicalPosition::new(0.0, 0.0),
           tauri::LogicalSize::new(1240.0, 800.0),
         )?;
+        #[cfg(target_os = "linux")]
+        {
+          use gtk::prelude::*;
+          let gtk_state = main_window.gtk_window().ok().map(|gtk_win| format!(
+            "visible={} mapped={} realized={} native_window={}",
+            gtk_win.is_visible(),
+            gtk_win.is_mapped(),
+            gtk_win.is_realized(),
+            gtk_win.window().is_some()
+          )).unwrap_or_else(|| "unavailable".to_string());
+          eprintln!("[window] manager-attached tauri_visible={} gtk={gtk_state}", main_window.is_visible().unwrap_or(false));
+        }
         #[cfg(windows)]
         platform::lock_windows_manager_webview_zoom(&_manager_wv, initial_zoom);
         #[cfg(not(windows))]

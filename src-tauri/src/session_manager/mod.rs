@@ -2187,45 +2187,49 @@ impl SessionManager {
   #[cfg(target_os = "linux")]
   fn schedule_linux_window_reveal(app: &AppHandle, reason: &'static str) {
     let app_handle = app.clone();
-    std::thread::spawn(move || {
-      let mut previous_delay_ms = 0_u64;
-      for (attempt, target_delay_ms) in [0_u64, 80, 240, 600, 1200].into_iter().enumerate() {
-        let delay_ms = target_delay_ms.saturating_sub(previous_delay_ms);
-        if delay_ms != 0 {
-          std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+    let _ = app.run_on_main_thread(move || {
+      let Some(win) = app_handle.get_window("main") else {
+        eprintln!("[window] {reason} main=missing");
+        return;
+      };
+      let before_visible = win.is_visible().unwrap_or(false);
+      let before_minimized = win.is_minimized().unwrap_or(false);
+      use gtk::prelude::*;
+      let before_gtk = win.gtk_window().ok().map(|gtk_win| {
+        format!(
+          "visible={} mapped={} realized={} native_window={}",
+          gtk_win.is_visible(),
+          gtk_win.is_mapped(),
+          gtk_win.is_realized(),
+          gtk_win.window().is_some()
+        )
+      }).unwrap_or_else(|| "unavailable".to_string());
+      eprintln!(
+        "[window] {reason} reveal-before tauri_visible={before_visible} minimized={before_minimized} gtk={before_gtk}"
+      );
+      let unminimize_result = win.unminimize();
+      let show_result = win.show();
+      let focus_result = win.set_focus();
+      let gtk_log = match win.gtk_window() {
+        Ok(gtk_win) => {
+          gtk_win.deiconify();
+          gtk_win.show_all();
+          gtk_win.present();
+          format!(
+            "visible={} mapped={} realized={} native_window={}",
+            gtk_win.is_visible(),
+            gtk_win.is_mapped(),
+            gtk_win.is_realized(),
+            gtk_win.window().is_some()
+          )
         }
-        previous_delay_ms = target_delay_ms;
-        let app_inner = app_handle.clone();
-        let _ = app_handle.run_on_main_thread(move || {
-          let Some(win) = app_inner.get_window("main") else {
-            eprintln!("[window] {reason} attempt={attempt} main=missing");
-            return;
-          };
-          let before_visible = win.is_visible().unwrap_or(false);
-          let before_minimized = win.is_minimized().unwrap_or(false);
-          eprintln!(
-            "[window] {reason} attempt={attempt} before visible={before_visible} minimized={before_minimized}"
-          );
-          let unminimize_result = win.unminimize();
-          let show_result = win.show();
-          let focus_result = win.set_focus();
-          use gtk::prelude::*;
-          let gtk_log = match win.gtk_window() {
-            Ok(gtk_win) => {
-              gtk_win.present();
-              gtk_win.deiconify();
-              gtk_win.show_all();
-              "gtk_window=ok gtk_present=ok gtk_deiconify=ok gtk_show_all=ok".to_string()
-            }
-            Err(e) => format!("gtk_window=err:{e}"),
-          };
-          let after_visible = win.is_visible().unwrap_or(false);
-          let after_minimized = win.is_minimized().unwrap_or(false);
-          eprintln!(
-            "[window] {reason} attempt={attempt} after visible={after_visible} minimized={after_minimized} {gtk_log} unminimize={unminimize_result:?} show={show_result:?} focus={focus_result:?}"
-          );
-        });
-      }
+        Err(e) => format!("error:{e}"),
+      };
+      let after_visible = win.is_visible().unwrap_or(false);
+      let after_minimized = win.is_minimized().unwrap_or(false);
+      eprintln!(
+        "[window] {reason} reveal-after tauri_visible={after_visible} minimized={after_minimized} gtk={gtk_log} unminimize={unminimize_result:?} show={show_result:?} focus={focus_result:?}"
+      );
     });
   }
 
