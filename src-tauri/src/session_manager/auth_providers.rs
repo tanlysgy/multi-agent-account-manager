@@ -2409,6 +2409,12 @@ impl SessionManager {
         )
       });
 
+      // Linux SSD Gtk3 toplevels stay Iconic/unmapped under Mutter; see lib.rs.
+      #[cfg(target_os = "linux")]
+      {
+        builder = builder.decorations(false);
+      }
+
       if let Some(ref tz) = timezone {
         builder = builder.initialization_script(platform::build_timezone_override_init_js(tz));
       }

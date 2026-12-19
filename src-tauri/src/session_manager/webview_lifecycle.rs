@@ -1976,6 +1976,10 @@ impl SessionManager {
         }
       });
 
+      // Linux SSD Gtk3 toplevels stay Iconic/unmapped under Mutter; see lib.rs.
+      #[cfg(target_os = "linux")]
+      let popup_builder = popup_builder.decorations(false);
+
       match popup_builder.build() {
         Ok(popup_window) => {
           #[cfg(target_os = "macos")]

@@ -3268,7 +3268,11 @@ pub fn run() {
         let main_window_builder = main_window_builder
           .title_bar_style(tauri::TitleBarStyle::Overlay)
           .hidden_title(true);
-        #[cfg(windows)]
+        // Linux: SSD (server-side decorated) Gtk3 windows stay Iconic/unmapped
+        // under Mutter on the target GNOME X11 setup (pure Gtk3 probe repro:
+        // decorated => IsUnMapped/Iconic, undecorated or CSD headerbar =>
+        // IsViewable/Normal). Use custom chrome like Windows.
+        #[cfg(any(windows, target_os = "linux"))]
         let main_window_builder = main_window_builder.decorations(false);
         #[cfg(target_os = "linux")]
         let main_window_builder = main_window_builder.visible(false);

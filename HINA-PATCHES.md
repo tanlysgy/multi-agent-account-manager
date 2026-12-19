@@ -84,3 +84,9 @@
 - **代码审查：** `tauri-plugin-single-instance`、global-shortcut、dialog、notification 和开源版 `extensions::register_plugins` 均没有 Linux 主窗口创建或隐藏逻辑；已发现的 `hide()` 目标仍是账号、预热或临时 WebView，主窗口隐藏仅来自关闭到托盘和托盘切换。
 - **依赖与范围：** Linux 增加直接 `gdkx11 = "0.18"` 依赖，使用锁文件已有的 `0.18.2`；仅修改 Linux GTK/X11 窗口仪器与 reveal，未修改账号协议、同步、额度或 IM。
 - **未验证：** 云端没有 Cargo/Rust 工具链，无法编译验证 GTK 信号和 `gdkx11::X11WindowExt::xid()` API，也未在小新部署；需在 Linux X11 环境确认事件顺序、`xid`、`gdk_state` 与 `xwininfo IsViewable` 是否一致。
+
+## Linux 窗口 SSD 根因与无边框修复（D 第三轮，2026-12-19）
+
+- **根因证据（小新 GNOME X11 实测）：** 纯 Gtk3 最小窗口（plain Gtk.Window / Gtk.Application anonymous / 带 application_id / 内嵌 WebKit / visible(false)+reveal，systemd-run、直接 setsid、gtk-launch 三种启动，大小/present/startup-id 变体）全部复现主窗口症状：GTK `mapped=true`、无 map-event、xwininfo `IsUnMapped`、`WM_STATE Iconic`、`_NET_WM_STATE` 空、`_MUTTER_NEEDS_FRAME=1`。对照：gnome-calculator（Gtk4 CSD）、eog/evince/gnome-disks（Gtk3 CSD headerbar）远程启动均 `IsViewable/Normal`；同一 Gtk3 probe 加 GtkHeaderBar（CSD）或 `set_decorated(false)` 后均 `IsViewable/Normal`（含 hidden-reveal 与 WebKit 变体）。结论：该 Mutter 环境下新建 SSD（server-side decorated）Gtk3 toplevel 不被 map，与 Tauri/托盘/单实例/子 webview/插件无关；叠号 Linux 主窗口此前是唯一走 SSD 的顶层窗（Windows 已 decorations(false)、macOS overlay）。
+- **修改：** Linux 主窗口、账号弹窗（webview_lifecycle popup）、小豆认证窗（auth_providers）统一 `decorations(false)`；前端 Linux 显示与 Windows 相同的自绘最小化/最大化/关闭按钮（拖拽区与双击最大化原本全桌面可用）。保留 visible(false)+reveal 与事件日志。
+- **范围：** 仅 Linux 窗口装饰与前端 caption 按钮显隐；未改账号协议、同步加密、额度、IM。

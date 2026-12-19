@@ -5791,7 +5791,9 @@ function renderDesktopDetailDrawer(
 }
 
 function renderWindowsCaptionControls(platform: ManagerSnapshot["platform"]): string {
-  if (platform !== "windows") return "";
+  // Linux main window is undecorated (Mutter SSD windows stay unmapped), so it
+  // needs the same custom caption controls as Windows.
+  if (platform !== "windows" && platform !== "linux") return "";
   return `
     <div class="wx-win-controls">
       <button id="win-minimize-btn" class="wx-win-btn" title="${tHtml("最小化")}" aria-label="${tHtml("最小化")}" type="button">${ICON_WIN_MIN}</button>
