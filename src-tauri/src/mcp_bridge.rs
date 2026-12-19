@@ -838,6 +838,46 @@ fn group_mcp_tool_schemas() -> Vec<Value> {
       "description": "读取账号总数、账号标识、显示名、登录状态和安全额度摘要。不会返回凭据。",
       "inputSchema": { "type": "object", "properties": {} }
     }),
+    json!({
+      "name": "notebook_list",
+      "description": "列出全局笔记本摘要，不返回笔记正文。",
+      "inputSchema": { "type": "object", "properties": {} }
+    }),
+    json!({
+      "name": "notebook_read",
+      "description": "按笔记 ID 或精确标题读取全局笔记正文。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "note_id": { "type": "string", "minLength": 1 },
+          "title": { "type": "string", "minLength": 1 }
+        },
+        "oneOf": [
+          { "required": ["note_id"] },
+          { "required": ["title"] }
+        ]
+      }
+    }),
+    json!({
+      "name": "notebook_upsert",
+      "description": "创建或更新全局笔记；可显式开启 AI 访问权限。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": { "type": "string", "minLength": 1 },
+          "content": { "type": "string" },
+          "tags": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "pinned": { "type": "boolean", "default": false },
+          "source_label": { "type": "string" },
+          "note_id": { "type": "string" },
+          "enable_ai_access": { "type": "boolean", "default": false }
+        },
+        "required": ["title", "content"]
+      }
+    }),
   ]
 }
 
@@ -849,8 +889,10 @@ pub fn local_mcp_tools_to_mcp_list() -> Vec<Value> {
 
 fn local_mcp_tool_risk(name: &str, args: &Value) -> DesktopToolRisk {
   match name {
-    "group_list" | "group_history" | "account_status" => DesktopToolRisk::ReadOnly,
-    "group_send" => DesktopToolRisk::Gui,
+    "group_list" | "group_history" | "account_status" | "notebook_list" | "notebook_read" => {
+      DesktopToolRisk::ReadOnly
+    }
+    "group_send" | "notebook_upsert" => DesktopToolRisk::Gui,
     _ => classify_tool_risk(name, args),
   }
 }
@@ -1016,6 +1058,73 @@ fn parse_target_members(args: &Value) -> Result<Option<Vec<AccountKey>>, String>
   Ok(Some(members))
 }
 
+fn optional_nonempty_string(args: &Value, name: &str) -> Result<Option<String>, String> {
+  match args.get(name) {
+    None | Some(Value::Null) => Ok(None),
+    Some(value) => value
+      .as_str()
+      .map(str::trim)
+      .filter(|value| !value.is_empty())
+      .map(|value| Some(value.to_string()))
+      .ok_or_else(|| format!("参数 {name} 必须是非空字符串")),
+  }
+}
+
+fn optional_bool(args: &Value, name: &str, default: bool) -> Result<bool, String> {
+  match args.get(name) {
+    None | Some(Value::Null) => Ok(default),
+    Some(value) => value
+      .as_bool()
+      .ok_or_else(|| format!("参数 {name} 必须是布尔值")),
+  }
+}
+
+fn parse_note_tags(args: &Value) -> Result<Vec<String>, String> {
+  let Some(value) = args.get("tags") else {
+    return Ok(Vec::new());
+  };
+  if value.is_null() {
+    return Ok(Vec::new());
+  }
+  value
+    .as_array()
+    .ok_or_else(|| "参数 tags 必须是字符串数组".to_string())?
+    .iter()
+    .map(|value| {
+      value
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "参数 tags 必须是字符串数组".to_string())
+    })
+    .collect()
+}
+
+fn notebook_note_summary(note: &crate::storage::NoteRecord) -> Value {
+  json!({
+    "id": note.id,
+    "title": note.title,
+    "tags": note.tags,
+    "pinned": note.pinned,
+    "source_label": note.source_label,
+    "created_at_ms": note.created_at_ms,
+    "updated_at_ms": note.updated_at_ms,
+    "content_chars": note.content.chars().count(),
+  })
+}
+
+fn notebook_note_detail(note: &crate::storage::NoteRecord) -> Value {
+  json!({
+    "id": note.id,
+    "title": note.title,
+    "content": note.content,
+    "tags": note.tags,
+    "pinned": note.pinned,
+    "source_label": note.source_label,
+    "created_at_ms": note.created_at_ms,
+    "updated_at_ms": note.updated_at_ms,
+  })
+}
+
 async fn execute_group_mcp_tool(
   tool_name: &str,
   args: &Value,
@@ -1140,7 +1249,79 @@ async fn execute_group_mcp_tool(
         .collect();
       Ok(json!({ "account_count": accounts.len(), "accounts": accounts }).to_string())
     }
-    _ => Err("不是群聊 MCP 工具".to_string()),
+    "notebook_list" => {
+      let snapshot = mgr.get_snapshot().await;
+      let notes = snapshot.notes.iter().map(notebook_note_summary).collect::<Vec<_>>();
+      Ok(json!({
+        "ai_note_access_enabled": snapshot.settings.ai_note_access_enabled,
+        "note_count": notes.len(),
+        "notes": notes,
+      })
+      .to_string())
+    }
+    "notebook_read" => {
+      let note_id = optional_nonempty_string(args, "note_id")?;
+      let title = optional_nonempty_string(args, "title")?;
+      if note_id.is_some() && title.is_some() {
+        return Err("参数 note_id 和 title 只能二选一".to_string());
+      }
+      if note_id.is_none() && title.is_none() {
+        return Err("参数 note_id 或 title 至少提供一个".to_string());
+      }
+      let snapshot = mgr.get_snapshot().await;
+      let note = snapshot
+        .notes
+        .iter()
+        .find(|note| note_id.as_deref().is_some_and(|id| note.id == id) || title.as_deref().is_some_and(|value| note.title == value))
+        .ok_or_else(|| "未找到对应的笔记".to_string())?;
+      Ok(json!({
+        "ai_note_access_enabled": snapshot.settings.ai_note_access_enabled,
+        "note": notebook_note_detail(note),
+      })
+      .to_string())
+    }
+    "notebook_upsert" => {
+      let title = required_string(args, "title")?;
+      let content = args
+        .get("content")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "参数 content 必须是字符串".to_string())?
+        .to_string();
+      let tags = parse_note_tags(args)?;
+      let pinned = optional_bool(args, "pinned", false)?;
+      let source_label = optional_nonempty_string(args, "source_label")?;
+      let note_id = optional_nonempty_string(args, "note_id")?;
+      let enable_ai_access = optional_bool(args, "enable_ai_access", false)?;
+      if enable_ai_access {
+        mgr.set_ai_note_access(&app, true).await?;
+      }
+      let snapshot = mgr
+        .upsert_note(
+          &app,
+          note_id.as_deref(),
+          &title,
+          &content,
+          tags,
+          pinned,
+          source_label.as_deref(),
+        )
+        .await?;
+      let saved_title: String = title.chars().take(120).collect();
+      let note = snapshot
+        .notes
+        .iter()
+        .filter(|note| note.title == saved_title)
+        .max_by_key(|note| note.updated_at_ms)
+        .ok_or_else(|| "保存笔记后未找到对应的笔记".to_string())?;
+      Ok(json!({
+        "note_id": note.id,
+        "title": note.title,
+        "ai_note_access_enabled": snapshot.settings.ai_note_access_enabled,
+        "note_count": snapshot.notes.len(),
+      })
+      .to_string())
+    }
+    _ => Err("不是群聊或笔记本 MCP 工具".to_string()),
   }
 }
 
@@ -1477,7 +1658,16 @@ async fn handle_local_mcp_http(
             "isError": true
           }
         })
-      } else if matches!(tool_name, "group_list" | "group_history" | "group_send" | "account_status") {
+      } else if matches!(
+        tool_name,
+        "group_list"
+          | "group_history"
+          | "group_send"
+          | "account_status"
+          | "notebook_list"
+          | "notebook_read"
+          | "notebook_upsert"
+      ) {
         match execute_group_mcp_tool(tool_name, &tool_args, Arc::clone(&mgr), app.clone()).await {
           Ok(out) => json!({
             "jsonrpc": "2.0",
@@ -1584,14 +1774,24 @@ mod tests {
   fn local_mcp_tools_include_group_schemas_without_breaking_desktop_tools() {
     let list = local_mcp_tools_to_mcp_list();
     assert!(list.iter().any(|t| t["name"] == "desktop_browser"));
-    for name in ["group_list", "group_history", "group_send", "account_status"] {
-      let tool = list.iter().find(|t| t["name"] == name).expect("group tool");
+    for name in [
+      "group_list",
+      "group_history",
+      "group_send",
+      "account_status",
+      "notebook_list",
+      "notebook_read",
+      "notebook_upsert",
+    ] {
+      let tool = list.iter().find(|t| t["name"] == name).expect("local MCP tool");
       assert_eq!(tool["inputSchema"]["type"], "object");
       assert!(tool["inputSchema"]["properties"].is_object());
     }
     let send = list.iter().find(|t| t["name"] == "group_send").unwrap();
     assert_eq!(send["inputSchema"]["required"], json!(["group_id", "content"]));
-    assert_eq!(list.len(), desktop_tools_to_mcp_list().len() + 4);
+    let notebook_upsert = list.iter().find(|t| t["name"] == "notebook_upsert").unwrap();
+    assert_eq!(notebook_upsert["inputSchema"]["required"], json!(["title", "content"]));
+    assert_eq!(list.len(), desktop_tools_to_mcp_list().len() + 7);
   }
 
   #[test]
@@ -1625,7 +1825,10 @@ mod tests {
     assert_eq!(local_mcp_tool_risk("group_list", &json!({})), DesktopToolRisk::ReadOnly);
     assert_eq!(local_mcp_tool_risk("group_history", &json!({})), DesktopToolRisk::ReadOnly);
     assert_eq!(local_mcp_tool_risk("account_status", &json!({})), DesktopToolRisk::ReadOnly);
+    assert_eq!(local_mcp_tool_risk("notebook_list", &json!({})), DesktopToolRisk::ReadOnly);
+    assert_eq!(local_mcp_tool_risk("notebook_read", &json!({})), DesktopToolRisk::ReadOnly);
     assert_eq!(local_mcp_tool_risk("group_send", &json!({})), DesktopToolRisk::Gui);
+    assert_eq!(local_mcp_tool_risk("notebook_upsert", &json!({})), DesktopToolRisk::Gui);
     assert!(local_mcp_policy_error(DesktopToolRisk::ReadOnly, ComputerUseApprovalMode::AlwaysAsk).is_none());
     assert!(local_mcp_policy_error(DesktopToolRisk::Gui, ComputerUseApprovalMode::AlwaysAsk).is_some());
     assert!(local_mcp_policy_error(DesktopToolRisk::Gui, ComputerUseApprovalMode::AutoGuiAskShell).is_none());
@@ -1638,6 +1841,9 @@ mod tests {
     assert!(required_string(&json!({"content": ""}), "content").is_err());
     assert!(parse_target_members(&json!({"target_members": "muse:abc"})).is_err());
     assert!(parse_target_members(&json!({"target_members": ["bad"]})).is_err());
+    assert!(optional_nonempty_string(&json!({}), "note_id").unwrap().is_none());
+    assert!(parse_note_tags(&json!({"tags": ["ok", 1]})).is_err());
+    assert!(optional_bool(&json!({"pinned": "yes"}), "pinned", false).is_err());
   }
 
   #[test]

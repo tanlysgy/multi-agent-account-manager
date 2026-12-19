@@ -50,3 +50,9 @@
 - **修改：** “消息已填入但未能自动触发发送”的轮询错误现在附带 origin/path、标题、readyState、visibilityState、viewport、body 前 120 字，以及 composer 标签/类型/文本长度、命中的发送按钮 selector 和 disabled 状态、可见按钮 aria-label 前 10 个；诊断继续清理 query、token 类文本。发送填入后重新 focus 并派发 `beforeinput`/`input`，发送按钮 disabled 时最多轮询约 3 秒再点击。
 - **批准类按钮：** 模态或批准相关按钮只进入诊断信息，不进入自动发送点击路径。
 - **验证：** 从 Rust raw string 抽取 `build_group_send_js` 与 `build_group_poll_js` 后，Node `--check` 均通过；`git diff --check` 通过。云端与小新均无 `cargo`/`rustc`，未执行 Rust 编译；小新当前没有该仓库工作树，未进行部署或“资源共享-同步开发群”重发，待部署后通过 `group_history` 核对上述 error 诊断字段。
+
+## 本地 MCP 全局笔记本工具
+
+- **工具：** 新增 `notebook_list`、`notebook_read`、`notebook_upsert`。列表返回笔记摘要和正文字符数；读取按 ID 或精确标题返回正文；写入创建或更新笔记，并返回笔记 ID、标题、AI 笔记访问开关状态和笔记数。
+- **权限：** `notebook_list` 与 `notebook_read` 为 `ReadOnly`；`notebook_upsert` 为 `Gui`，沿用本地 MCP 的电脑控制开关和批准策略。
+- **范围：** 数据来自全局 SessionManager 笔记本快照，`notebook_upsert` 可通过 `enable_ai_access=true` 开启 AI 笔记访问；未返回账号凭证，未修改账号协议、Cookie、同步加密或前端。
