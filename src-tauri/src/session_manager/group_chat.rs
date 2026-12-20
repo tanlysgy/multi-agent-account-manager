@@ -3103,7 +3103,10 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
-  pub(super) async fn eval_json_callback(webview: &tauri::Webview, js: &str) -> Option<serde_json::Value> {
+  async fn eval_json_callback_inner(
+    webview: &tauri::Webview,
+    js: &str,
+  ) -> Result<serde_json::Value, &'static str> {
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     let tx_cell = Arc::new(std::sync::Mutex::new(Some(tx)));
     let tx_inner = Arc::clone(&tx_cell);
@@ -3113,17 +3116,41 @@ impl SessionManager {
           let _ = sender.send(raw);
         }
       })
-      .ok()?;
+      .map_err(|_| "eval_err")?;
     let raw = tokio::time::timeout(std::time::Duration::from_millis(5000), rx)
       .await
-      .ok()?
-      .ok()?;
+      .map_err(|_| "timeout")?
+      .map_err(|_| "timeout")?;
     if let Ok(inner_json) = serde_json::from_str::<String>(&raw) {
-      if let Ok(val) = serde_json::from_str::<serde_json::Value>(&inner_json) {
-        return Some(val);
+      if let Ok(value) = serde_json::from_str::<serde_json::Value>(&inner_json) {
+        return Ok(value);
       }
     }
-    serde_json::from_str::<serde_json::Value>(&raw).ok()
+    serde_json::from_str::<serde_json::Value>(&raw).map_err(|_| "parse")
+  }
+
+  #[cfg(desktop)]
+  pub(super) async fn eval_json_callback(webview: &tauri::Webview, js: &str) -> Option<serde_json::Value> {
+    Self::eval_json_callback_inner(webview, js).await.ok()
+  }
+
+  #[cfg(desktop)]
+  pub(super) async fn eval_json_callback_diag(
+    webview: &tauri::Webview,
+    js: &str,
+    tag: &str,
+  ) -> Option<serde_json::Value> {
+    match Self::eval_json_callback_inner(webview, js).await {
+      Ok(value) => Some(value),
+      Err(kind) => {
+        eprintln!(
+          "[group-eval] tag={tag} label={} fail={kind} js_len={}",
+          webview.label(),
+          js.len()
+        );
+        None
+      }
+    }
   }
 
   pub(super) async fn update_group_message_approval_state(

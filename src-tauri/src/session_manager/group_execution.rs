@@ -1636,7 +1636,7 @@ impl SessionManager {
         return JSON.stringify({ connecting: false });
       }
     })()"#;
-    let first = Self::eval_json_callback(wv, wake_js).await;
+    let first = Self::eval_json_callback_diag(wv, wake_js, "wake").await;
     tokio::time::sleep(std::time::Duration::from_millis(380)).await;
     if first
       .and_then(|v| v.get("connecting").and_then(|b| b.as_bool()))
@@ -1644,7 +1644,7 @@ impl SessionManager {
     {
       for _ in 0..18 {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let still = Self::eval_json_callback(wv, wake_js)
+        let still = Self::eval_json_callback_diag(wv, wake_js, "wake")
           .await
           .and_then(|v| v.get("connecting").and_then(|b| b.as_bool()))
           .unwrap_or(false);
@@ -1653,6 +1653,24 @@ impl SessionManager {
         }
       }
     }
+  }
+
+  #[cfg(desktop)]
+  async fn probe_group_webview_alive(wv: &tauri::Webview) -> bool {
+    let probe_js = "JSON.stringify({alive:true,ready:document.readyState,vis:document.visibilityState})";
+    for attempt in 0..2 {
+      if Self::eval_json_callback_diag(wv, probe_js, "probe")
+        .await
+        .and_then(|value| value.get("alive").and_then(|alive| alive.as_bool()))
+        == Some(true)
+      {
+        return true;
+      }
+      if attempt == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+      }
+    }
+    false
   }
 
   #[cfg(desktop)]
@@ -1665,6 +1683,19 @@ impl SessionManager {
       if let Some(entry) = locked.warm_pool.remove(key) {
         Self::close_warm_entry(app, entry);
       }
+    }
+  }
+
+  #[cfg(desktop)]
+  async fn discard_group_webview_force(&self, app: &AppHandle, group_id: &str, key: &AccountKey) {
+    let mut locked = self.inner.lock().await;
+    locked
+      .group_context_synced
+      .remove(&(group_id.to_string(), key.clone()));
+    if let Some(entry) = locked.warm_pool.remove(key) {
+      let label = entry.webview_label.clone();
+      Self::close_warm_entry(app, entry);
+      locked.invalidate_webview_layout_cache(&label);
     }
   }
 
@@ -1885,7 +1916,7 @@ impl SessionManager {
       return None;
     }
 
-    let (wv, view_instance_id) =
+    let (mut wv, mut view_instance_id) =
       match self.ensure_group_member_webview_ready(app, member_key).await {
         Ok(pair) => pair,
         Err(err) => {
@@ -1913,6 +1944,56 @@ impl SessionManager {
 
     {
       Self::wake_and_settle_group_webview(&wv).await;
+
+      if !Self::probe_group_webview_alive(&wv).await {
+        eprintln!(
+          "[group-eval] member webview unresponsive before send, rebuilding once label={}",
+          wv.label()
+        );
+        self.discard_group_webview_force(app, group_id, member_key).await;
+        let (rebuilt_wv, rebuilt_view_instance_id) =
+          match self.ensure_group_member_webview_ready(app, member_key).await {
+            Ok(pair) => pair,
+            Err(err) => {
+              self
+                .update_group_message_state(
+                  app,
+                  group_id,
+                  msg_id,
+                  GroupReplyStatus::Error,
+                  Some(String::new()),
+                  Some(Some(err)),
+                  true,
+                )
+                .await;
+              return None;
+            }
+          };
+        wv = rebuilt_wv;
+        view_instance_id = rebuilt_view_instance_id;
+        #[cfg(target_os = "linux")]
+        Self::ensure_linux_group_webview_visible(app, &wv);
+        self
+          .prepare_group_member_thread(group_id, member_key, &wv)
+          .await;
+        Self::wake_and_settle_group_webview(&wv).await;
+        if !Self::probe_group_webview_alive(&wv).await {
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              Some(String::new()),
+              Some(Some(
+                "成员页面无响应（eval 超时），已重建页面仍未恢复，请切换至该账号页确认状态".to_string(),
+              )),
+              true,
+            )
+            .await;
+          return None;
+        }
+      }
 
       let Some((_, _, prompt_text, mut fingerprint, mut context_ids)) = self
         .build_turn_prompt_for_member(
@@ -1995,9 +2076,26 @@ impl SessionManager {
       }
       let send_js = build_group_send_js(&adapter, msg_id, &effective_prompt_text);
       let mut send_res_opt = None;
+      let mut send_eval_retries = 0usize;
       for attempt in 0..32 {
-        let Some(send_res) = Self::eval_json_callback(&wv, &send_js).await else {
-          break;
+        let Some(send_res) = Self::eval_json_callback_diag(&wv, &send_js, "send").await else {
+          let probe_js = format!(
+            "JSON.stringify({{job: Boolean(window.__maamGroupJobs && window.__maamGroupJobs[{}])}})",
+            serde_json::to_string(msg_id).unwrap_or_else(|_| "\"\"".to_string())
+          );
+          match Self::eval_json_callback_diag(&wv, &probe_js, "send-probe").await {
+            Some(probe) if probe.get("job").and_then(|value| value.as_bool()) == Some(true) => {
+              send_res_opt = Some(serde_json::json!({"ok": true, "dispatchPending": true}));
+              tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+              break;
+            }
+            Some(_) if send_eval_retries < 1 => {
+              send_eval_retries += 1;
+              tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+              continue;
+            }
+            _ => break,
+          }
         };
         let ok = send_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
@@ -2033,6 +2131,23 @@ impl SessionManager {
             let _ = mgr_wv.set_focus();
           }
         }
+      }
+      if send_res_opt.is_none() {
+        self.discard_hung_group_webview(app, group_id, member_key).await;
+        self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Error,
+            Some(String::new()),
+            Some(Some(
+              "向该账号发送消息失败：页面 eval 无响应，请切换至该账号页确认后重试".to_string(),
+            )),
+            true,
+          )
+          .await;
+        return None;
       }
       if let Some(send_res) = send_res_opt.filter(|result| result.get("ok").and_then(|v| v.as_bool()) != Some(true)) {
         let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
@@ -2099,13 +2214,17 @@ impl SessionManager {
       let mut delivered_context = Some(context_ids);
       for _ in 0..420 {
         tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-        let res = match Self::eval_json_callback(&wv, &poll_js).await {
+        let res = match Self::eval_json_callback_diag(&wv, &poll_js, "poll").await {
           Some(v) => {
             poll_eval_misses = 0;
             v
           }
           None => {
             poll_eval_misses += 1;
+            #[cfg(target_os = "linux")]
+            if poll_eval_misses == 2 {
+              Self::ensure_linux_group_webview_visible(app, &wv);
+            }
             if app.get_webview(wv.label()).is_some() && poll_eval_misses < 6 {
               continue;
             }

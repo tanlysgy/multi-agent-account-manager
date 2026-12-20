@@ -1935,6 +1935,9 @@ pub fn place_linux_webview_in_fixed(
         if rw != w || rh != h {
           widget.set_size_request(w, h);
         }
+        if raise && !widget.is_visible() {
+          widget.show_all();
+        }
       } else if let Some(box_) = parent.dynamic_cast_ref::<gtk::Box>() {
         // 在 wry 默认的 GtkBox 堆叠容器里：找 box 内已有的 Fixed，没有就新建
         // 一个 pack 进去，然后把 webview 从 box 里 remove、put 进 Fixed。
@@ -1957,7 +1960,7 @@ pub fn place_linux_webview_in_fixed(
         // Fixed 按子 widget 的 size request 分配尺寸，不设的话只会拿到
         // natural size，舞台尺寸不生效。
         widget.set_size_request(w, h);
-        if was_visible {
+        if was_visible || raise {
           widget.show_all();
         }
         // 只在真正重挂时打一行，避免每次 layout 刷屏。
