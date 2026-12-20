@@ -89,7 +89,7 @@ pub enum MobileSessionEvent {
     #[serde(default)]
     url: Option<String>,
   },
-  #[serde(rename_all = "camelCase")]
+  #[serde(rename = "oauthCallback", alias = "oAuthCallback", rename_all = "camelCase")]
   OAuthCallback {
     url: String,
   },
@@ -542,7 +542,7 @@ pub async fn scan_qr_code(app: &AppHandle) -> Result<MobileScanQrResponse, Strin
     .map_err(|e| e.to_string())
 }
 
-#[cfg(target_os = "android")]
+#[cfg(mobile)]
 pub async fn save_download(
   app: &AppHandle,
   source: &std::path::Path,

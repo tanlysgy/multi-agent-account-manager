@@ -561,7 +561,14 @@ pub async fn test_subscription_nodes_temp(
     .filter(|node| node.enabled)
     .map(standalone_node)
     .collect();
-  const MOBILE_TEST_BATCH_SIZE: usize = 40;
+  #[cfg(target_os = "ios")]
+  const MOBILE_TEST_BATCH_SIZE: usize = 12;
+  #[cfg(not(target_os = "ios"))]
+  const MOBILE_TEST_BATCH_SIZE: usize = 20;
+  #[cfg(target_os = "ios")]
+  const MOBILE_TEST_CONCURRENCY: usize = 4;
+  #[cfg(not(target_os = "ios"))]
+  const MOBILE_TEST_CONCURRENCY: usize = 6;
   let mut results = Vec::new();
   for batch in nodes.chunks(MOBILE_TEST_BATCH_SIZE) {
     let batch = batch.to_vec();
@@ -610,7 +617,7 @@ pub async fn test_subscription_nodes_temp(
               });
             (node.id, node.name, outcome)
           })
-          .buffer_unordered(8)
+          .buffer_unordered(MOBILE_TEST_CONCURRENCY)
           .collect::<Vec<_>>()
           .await,
       );

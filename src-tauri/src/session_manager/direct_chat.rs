@@ -669,7 +669,18 @@ impl SessionManager {
         crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
       }
     } else if key.provider_id.is_muse() {
-      match crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
+      let mut outcome =
+        crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header).await;
+      if matches!(outcome, crate::protocol_client::ProtocolOutcome::NeedsAuth(_)) && was_authenticated {
+        self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
+        if let Ok(fresh_cookie) = self.read_protocol_cookie_header_for_key(app, &key).await {
+          if !fresh_cookie.trim().is_empty() && fresh_cookie != cookie_header {
+            outcome =
+              crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &fresh_cookie).await;
+          }
+        }
+      }
+      match outcome {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
           let _ = self
             .apply_detected_metadata(
@@ -3907,18 +3918,31 @@ impl SessionManager {
             )
             .await
           } else if key.provider_id.is_muse() {
-            crate::protocol_muse::resolve_approval_and_resume_in_session(
-              proxy_url.as_ref(),
-              &cookie_header,
-              approval.conversation_id.as_deref(),
-              &approval.approval_id,
-              &clean_decision,
-              approval.message_revision,
-              approval.allow_always_scope.as_deref(),
-              None,
-              Some(prog_tx.clone()),
-            )
-            .await
+            let muse_sid = bound_thread_url
+              .as_deref()
+              .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
+              .or_else(|| {
+                approval
+                  .conversation_id
+                  .as_deref()
+                  .map(str::trim)
+                  .filter(|s| !s.is_empty())
+                  .map(ToString::to_string)
+              });
+            mgr
+              .resolve_muse_approval_with_tracking(
+                &key,
+                proxy_url.as_ref(),
+                &cookie_header,
+                muse_sid.as_deref(),
+                &approval.approval_id,
+                &clean_decision,
+                approval.message_revision,
+                approval.allow_always_scope.as_deref(),
+                Some(prog_tx.clone()),
+                !is_negative_approval_decision(&clean_decision),
+              )
+              .await
           } else {
             crate::protocol_client::ProtocolOutcome::FallbackWebView("该服务暂不支持原地授权确认".to_string())
           };
@@ -4351,23 +4375,35 @@ impl SessionManager {
         )
         .await
       } else if member_key.provider_id.is_muse() {
-        crate::protocol_muse::resolve_approval_and_resume_in_session(
+        let muse_sid = bound_thread_url
+          .as_deref()
+          .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
+          .or_else(|| {
+            approval
+              .conversation_id
+              .as_deref()
+              .map(str::trim)
+              .filter(|s| !s.is_empty())
+              .map(ToString::to_string)
+          });
+        Box::pin(mgr.resolve_muse_approval_with_tracking(
+          &member_key,
           proxy_url.as_ref(),
           &cookie_header,
-          approval.conversation_id.as_deref(),
+          muse_sid.as_deref(),
           &approval.approval_id,
           &clean_decision,
           approval.message_revision,
           approval.allow_always_scope.as_deref(),
-          None,
           Some(prog_tx.clone()),
-        )
+          !is_negative_approval_decision(&clean_decision),
+        ))
         .await
       } else {
         crate::protocol_client::ProtocolOutcome::FallbackWebView("该服务暂不支持原地授权确认".to_string())
       };
 
-      let outcome = auto_resolve_protocol_approvals(
+      let outcome = Box::pin(auto_resolve_protocol_approvals(
         &member_key.provider_id,
         proxy_url.as_ref(),
         &cookie_header,
@@ -4376,7 +4412,7 @@ impl SessionManager {
         !is_negative_approval_decision(&clean_decision),
         initial_outcome,
         Some(prog_tx),
-      )
+      ))
       .await;
       drop(_member_guard);
       let _ = fwd_handle.await;

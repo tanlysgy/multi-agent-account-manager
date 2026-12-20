@@ -474,7 +474,6 @@ pub(crate) struct InnerState {
   cookie_checked_at: HashMap<AccountKey, u64>,
   #[cfg(desktop)]
   in_flight_group_members: HashMap<AccountKey, usize>,
-  in_flight_protocol_muse: HashMap<AccountKey, usize>,
   recent_muse_activity_ms: HashMap<AccountKey, u64>,
   group_context_synced: HashMap<(String, AccountKey), (u64, u64)>,
   group_member_context_ids: HashMap<(String, AccountKey), HashSet<String>>,
@@ -968,17 +967,37 @@ pub(crate) async fn auto_resolve_protocol_approvals(
     };
 
     let next_outcome = if provider_id.is_muse() {
-      crate::protocol_muse::resolve_approval_and_resume_in_session(
+      let muse_sid = last_thread_url
+        .as_deref()
+        .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
+        .or_else(|| {
+          approval
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        });
+      let pick_fn = |req: &DirectApprovalRequest| {
+        pick_protocol_auto_approve_decision(&ProviderId::muse(), req)
+      };
+      let inline_aa = crate::protocol_muse::MuseInlineAutoApprove {
+        enabled: auto_approve_flag,
+        max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
+        pick_decision: &pick_fn,
+      };
+      Box::pin(crate::protocol_muse::resolve_approval_and_resume_in_session_with_auto_approve(
         proxy_url,
         cookie_header,
-        approval.conversation_id.as_deref(),
+        muse_sid.as_deref(),
         &approval.approval_id,
         &decision,
         approval.message_revision,
         approval.allow_always_scope.as_deref(),
         Some(&seen_ids),
         step_tx,
-      )
+        Some(&inline_aa),
+      ))
       .await
     } else {
       let cid = approval
@@ -993,13 +1012,14 @@ pub(crate) async fn auto_resolve_protocol_approvals(
         })
         .unwrap_or_default();
       let did = approval.dispatch_id.as_deref().unwrap_or("");
-      crate::protocol_hark::resolve_approval_and_resume(
+      crate::protocol_hark::resolve_approval_and_resume_with_ignored(
         proxy_url,
         cookie_header,
         &cid,
         did,
         &approval.approval_id,
         &decision,
+        Some(&seen_ids),
         step_tx,
       )
       .await
@@ -1115,7 +1135,35 @@ pub struct SessionManager {
   pub(crate) im_channels: Arc<crate::im_channel::ImChannelRuntime>,
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
   group_stop_versions: std::sync::Mutex<HashMap<String, u64>>,
+  in_flight_protocol_muse: std::sync::Mutex<HashMap<AccountKey, usize>>,
   pub(crate) inner: Mutex<InnerState>,
+}
+
+struct MuseInFlightGuard<'a> {
+  map: &'a std::sync::Mutex<HashMap<AccountKey, usize>>,
+  key: AccountKey,
+}
+
+impl<'a> MuseInFlightGuard<'a> {
+  fn enter(map: &'a std::sync::Mutex<HashMap<AccountKey, usize>>, key: AccountKey) -> Self {
+    if let Ok(mut guard) = map.lock() {
+      *guard.entry(key.clone()).or_insert(0) += 1;
+    }
+    Self { map, key }
+  }
+}
+
+impl Drop for MuseInFlightGuard<'_> {
+  fn drop(&mut self) {
+    if let Ok(mut guard) = self.map.lock() {
+      if let Some(cnt) = guard.get_mut(&self.key) {
+        *cnt = cnt.saturating_sub(1);
+        if *cnt == 0 {
+          guard.remove(&self.key);
+        }
+      }
+    }
+  }
 }
 
 impl SessionManager {
@@ -1261,6 +1309,7 @@ impl SessionManager {
       im_channels,
       self_hosted_rt,
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
+      in_flight_protocol_muse: std::sync::Mutex::new(HashMap::new()),
       inner: Mutex::new(InnerState {
         storage: loaded.storage,
         app_data_dir,
@@ -1277,7 +1326,6 @@ impl SessionManager {
         cookie_checked_at: HashMap::new(),
         #[cfg(desktop)]
         in_flight_group_members: HashMap::new(),
-        in_flight_protocol_muse: HashMap::new(),
         recent_muse_activity_ms: HashMap::new(),
         group_context_synced: HashMap::new(),
         group_member_context_ids: HashMap::new(),
@@ -1380,12 +1428,9 @@ impl SessionManager {
     checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
   ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
     let base_key = base_account_key(key);
+    let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
     {
       let mut locked = self.inner.lock().await;
-      *locked
-        .in_flight_protocol_muse
-        .entry(base_key.clone())
-        .or_insert(0) += 1;
       locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
@@ -1393,7 +1438,7 @@ impl SessionManager {
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
     };
-    let res = crate::protocol_muse::send_and_stream_reply_with_auto_approve(
+    let res = Box::pin(crate::protocol_muse::send_and_stream_reply_with_auto_approve(
       proxy_url,
       cookie_header,
       prompt,
@@ -1401,15 +1446,10 @@ impl SessionManager {
       progress_tx,
       Some(&muse_auto),
       checkpoint,
-    )
+    ))
     .await;
+    drop(_in_flight_guard);
     let mut locked = self.inner.lock().await;
-    if let Some(cnt) = locked.in_flight_protocol_muse.get_mut(&base_key) {
-      *cnt = cnt.saturating_sub(1);
-      if *cnt == 0 {
-        locked.in_flight_protocol_muse.remove(&base_key);
-      }
-    }
     let now = now_ms();
     locked.recent_muse_activity_ms.insert(base_key, now);
     locked
@@ -1431,12 +1471,9 @@ impl SessionManager {
     checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
   ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
     let base_key = base_account_key(key);
+    let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
     {
       let mut locked = self.inner.lock().await;
-      *locked
-        .in_flight_protocol_muse
-        .entry(base_key.clone())
-        .or_insert(0) += 1;
       locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
@@ -1444,7 +1481,7 @@ impl SessionManager {
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
     };
-    let res = crate::protocol_muse::send_side_chat_stream_reply(
+    let res = Box::pin(crate::protocol_muse::send_side_chat_stream_reply(
       &key.uuid,
       title,
       proxy_url,
@@ -1454,15 +1491,10 @@ impl SessionManager {
       progress_tx,
       Some(&muse_auto),
       checkpoint,
-    )
+    ))
     .await;
+    drop(_in_flight_guard);
     let mut locked = self.inner.lock().await;
-    if let Some(cnt) = locked.in_flight_protocol_muse.get_mut(&base_key) {
-      *cnt = cnt.saturating_sub(1);
-      if *cnt == 0 {
-        locked.in_flight_protocol_muse.remove(&base_key);
-      }
-    }
     let now = now_ms();
     locked.recent_muse_activity_ms.insert(base_key, now);
     locked
@@ -1485,12 +1517,9 @@ impl SessionManager {
     checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
   ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
     let base_key = base_account_key(key);
+    let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
     {
       let mut locked = self.inner.lock().await;
-      *locked
-        .in_flight_protocol_muse
-        .entry(base_key.clone())
-        .or_insert(0) += 1;
       locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
@@ -1498,7 +1527,7 @@ impl SessionManager {
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
     };
-    let res = crate::protocol_muse::send_group_session_stream_reply(
+    let res = Box::pin(crate::protocol_muse::send_group_session_stream_reply(
       &key.uuid,
       group_title,
       bound_thread_url,
@@ -1509,15 +1538,58 @@ impl SessionManager {
       progress_tx,
       Some(&muse_auto),
       checkpoint,
-    )
+    ))
     .await;
+    drop(_in_flight_guard);
     let mut locked = self.inner.lock().await;
-    if let Some(cnt) = locked.in_flight_protocol_muse.get_mut(&base_key) {
-      *cnt = cnt.saturating_sub(1);
-      if *cnt == 0 {
-        locked.in_flight_protocol_muse.remove(&base_key);
-      }
+    let now = now_ms();
+    locked.recent_muse_activity_ms.insert(base_key, now);
+    locked
+      .recent_muse_activity_ms
+      .retain(|_, ts| now.saturating_sub(*ts) <= 300_000);
+    res
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) async fn resolve_muse_approval_with_tracking(
+    &self,
+    key: &AccountKey,
+    proxy_url: Option<&Url>,
+    cookie_header: &str,
+    session_id: Option<&str>,
+    approval_id: &str,
+    decision: &str,
+    expected_message_revision: Option<i64>,
+    allow_always_scope: Option<&str>,
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    allow_inline_auto: bool,
+  ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+    let base_key = base_account_key(key);
+    let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
+    {
+      let mut locked = self.inner.lock().await;
+      locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
+    let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
+      enabled: &self.auto_approve,
+      max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
+      pick_decision: &pick_muse_auto_approve_decision,
+    };
+    let res = Box::pin(crate::protocol_muse::resolve_approval_and_resume_in_session_with_auto_approve(
+      proxy_url,
+      cookie_header,
+      session_id,
+      approval_id,
+      decision,
+      expected_message_revision,
+      allow_always_scope,
+      None,
+      progress_tx,
+      allow_inline_auto.then_some(&muse_auto),
+    ))
+    .await;
+    drop(_in_flight_guard);
+    let mut locked = self.inner.lock().await;
     let now = now_ms();
     locked.recent_muse_activity_ms.insert(base_key, now);
     locked
@@ -1529,8 +1601,8 @@ impl SessionManager {
   fn start_webview_auto_approve_watcher(self: &Arc<Self>, app: AppHandle) {
     let mgr = Arc::clone(self);
     tauri::async_runtime::spawn(async move {
-      let triggered_waiting: Arc<std::sync::Mutex<HashSet<(String, String)>>> =
-        Arc::new(std::sync::Mutex::new(HashSet::new()));
+      let triggered_waiting: Arc<std::sync::Mutex<HashMap<(String, String), std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
       let msg_auto_counts: Arc<std::sync::Mutex<HashMap<String, usize>>> =
         Arc::new(std::sync::Mutex::new(HashMap::new()));
       loop {
@@ -1541,10 +1613,11 @@ impl SessionManager {
           if let Ok(mut c) = msg_auto_counts.lock() {
             c.clear();
           }
-          tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+          tokio::time::sleep(std::time::Duration::from_secs(2)).await;
           continue;
         }
         if let Ok(mut g) = triggered_waiting.lock() {
+          g.retain(|_, ts| ts.elapsed() < std::time::Duration::from_secs(120));
           if g.len() > 256 {
             g.clear();
           }
@@ -1561,7 +1634,11 @@ impl SessionManager {
           let mut out: Vec<(AccountKey, Option<Url>)> = Vec::new();
           let mut group_ap: Vec<(String, String, String, String)> = Vec::new();
           let mut direct_ap: Vec<(ProviderId, String, String, String, String)> = Vec::new();
-          let mut resolving_muse: HashSet<AccountKey> = HashSet::new();
+          let mut resolving_muse: HashSet<AccountKey> = mgr
+            .in_flight_protocol_muse
+            .lock()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default();
 
           let mut push_muse_target = |key: &AccountKey, require_webview: bool| {
             let base = base_account_key(key);
@@ -1599,9 +1676,6 @@ impl SessionManager {
           for k in locked.in_flight_group_members.keys() {
             push_muse_target(k, true);
           }
-          for k in locked.in_flight_protocol_muse.keys() {
-            push_muse_target(k, false);
-          }
           for (k, ts) in &locked.recent_muse_activity_ms {
             if now.saturating_sub(*ts) <= 300_000 {
               push_muse_target(k, false);
@@ -1614,12 +1688,16 @@ impl SessionManager {
             if used >= MAX_PROTOCOL_AUTO_APPROVALS {
               return false;
             }
-            if trig.insert((mid.to_string(), aid.to_string())) {
-              cnts.insert(mid.to_string(), used + 1);
-              true
-            } else {
-              false
+            let key = (mid.to_string(), aid.to_string());
+            if trig
+              .get(&key)
+              .is_some_and(|ts| ts.elapsed() < std::time::Duration::from_secs(25))
+            {
+              return false;
             }
+            trig.insert(key, std::time::Instant::now());
+            cnts.insert(mid.to_string(), used + 1);
+            true
           };
           for g in &locked.store.group_chats {
             for m in &g.messages {

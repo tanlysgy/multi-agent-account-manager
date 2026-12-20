@@ -249,6 +249,9 @@ impl SessionManager {
       if !spec.info.enabled {
         continue;
       }
+      if !acc.provider_id.is_custom() && acc.auth_state == AuthState::LoggedOut {
+        continue;
+      }
       let key_str = format!("{}:{}", acc.provider_id.as_str(), acc.uuid);
       let mut cookie_specs: Vec<platform::ImportedCookieSpec> = Vec::new();
 
@@ -400,7 +403,6 @@ impl SessionManager {
     let mut pending_cookie_writes: Vec<(
       AccountKey,
       ProviderSpec,
-      String,
       PathBuf,
       Vec<platform::ImportedCookieSpec>,
     )> = Vec::new();
@@ -647,9 +649,15 @@ impl SessionManager {
         if let Some(existing) = locked.store.accounts.iter_mut().find(|a| {
           a.provider_id == incoming.provider_id && a.uuid == incoming.uuid
         }) {
-          let accept_cookie = existing.auth_state != AuthState::Authenticated
-            || incoming.auth_updated_at_ms > existing.auth_updated_at_ms
-            || (incoming.auth_updated_at_ms == 0 && existing.auth_updated_at_ms == 0);
+          let incoming_authenticated =
+            incoming.auth_state == AuthState::Authenticated || incoming.provider_id.is_custom();
+          let accept_cookie = if existing.auth_state == AuthState::Authenticated {
+            incoming_authenticated
+              && (incoming.auth_updated_at_ms > existing.auth_updated_at_ms
+                || (incoming.auth_updated_at_ms == 0 && existing.auth_updated_at_ms == 0))
+          } else {
+            incoming.auth_state != AuthState::LoggedOut
+          };
           if accept_cookie {
             accepted_cookie_ts.insert(
               (incoming.provider_id.clone(), incoming.uuid.clone()),
@@ -735,11 +743,21 @@ impl SessionManager {
               rec.proxy_pool_node_id = pool_node_id_valid;
               rec.proxy_url = None;
               rec.proxy_via_relay = false;
+              proxy_changed_keys.push(AccountKey {
+                provider_id: rec.provider_id.clone(),
+                uuid: rec.uuid.clone(),
+              });
             } else {
               rec.proxy_url = proxy_valid;
               rec.proxy_via_relay = rec.proxy_via_relay && rec.proxy_url.is_some();
               rec.proxy_pool_id = None;
               rec.proxy_pool_node_id = None;
+              if rec.proxy_url.is_some() {
+                proxy_changed_keys.push(AccountKey {
+                  provider_id: rec.provider_id.clone(),
+                  uuid: rec.uuid.clone(),
+                });
+              }
             }
           } else {
             rec.proxy_url = None;
@@ -1336,16 +1354,9 @@ impl SessionManager {
           provider_id: acc.provider_id.clone(),
           uuid: acc.uuid.clone(),
         };
-        let effective_proxy_raw = Self::resolve_account_effective_proxy(&locked.store, &acc)
-          .ok()
-          .flatten()
-          .and_then(|u| crate::proxy_bridge::resolve_local_http_proxy(&u).ok().or(Some(u)))
-          .map(|u| u.to_string())
-          .unwrap_or_default();
         pending_cookie_writes.push((
           key,
           spec,
-          effective_proxy_raw,
           app_data_dir.join("profiles").join(&acc.uuid),
           merged_specs,
         ));
@@ -1379,11 +1390,16 @@ impl SessionManager {
       }
     }
 
-    let proxy_sync_error = if merged_proxy_pools > 0 || !proxy_changed_keys.is_empty() {
-      self.sync_singbox_runtime(app).await.err()
-    } else {
-      None
+    let has_any_proxy_pool = {
+      let locked = self.inner.lock().await;
+      !locked.store.proxy_pools.is_empty()
     };
+    let proxy_sync_error =
+      if merged_proxy_pools > 0 || !proxy_changed_keys.is_empty() || (include_proxy && has_any_proxy_pool) {
+        self.sync_singbox_runtime(app).await.err()
+      } else {
+        None
+      };
 
     let mut skipped_cookie_accounts = 0usize;
     let mut first_cookie_err: Option<String> = None;
@@ -1391,10 +1407,22 @@ impl SessionManager {
 
     let mut cookie_ok_keys: HashSet<AccountKey> = HashSet::new();
 
-    for (key, spec, proxy_raw, profile_dir, specs) in pending_cookie_writes {
+    for (key, spec, profile_dir, specs) in pending_cookie_writes {
       let Ok(url) = Url::parse(&spec.info.entry_url) else {
         skipped_cookie_accounts += 1;
         continue;
+      };
+      let proxy_raw = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
+          .and_then(|u| crate::proxy_bridge::resolve_local_http_proxy(&u).ok().or(Some(u)))
+          .map(|u| u.to_string())
+          .unwrap_or_default()
       };
       let clear_hosts = spec.cookie_hosts();
       match self
@@ -1402,6 +1430,9 @@ impl SessionManager {
         .await
       {
         Ok(_) => {
+          if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+            cache.remove(&key);
+          }
           cookie_ok_keys.insert(key.clone());
           if !refreshed_keys.contains(&key) {
             refreshed_keys.push(key);
@@ -1546,24 +1577,12 @@ impl SessionManager {
       } else if key.provider_id.is_xiaodou()
         || key.provider_id.is_dot()
         || key.provider_id.is_gemini()
+        || key.provider_id.is_hark()
+        || key.provider_id.is_muse()
       {
         let _ = self
           .refresh_lightweight_account_status(app, key.clone(), false)
           .await;
-      } else if key.provider_id.is_hark() || key.provider_id.is_muse() {
-        let is_lightweight = {
-          let locked = self.inner.lock().await;
-          locked
-            .store
-            .accounts
-            .iter()
-            .any(|a| a.provider_id == key.provider_id && a.uuid == key.uuid && a.lightweight_chat)
-        };
-        if is_lightweight {
-          let _ = self
-            .refresh_lightweight_account_status(app, key.clone(), false)
-            .await;
-        }
       }
     }
 
@@ -1622,7 +1641,7 @@ impl SessionManager {
     let account_count = payload.accounts.len();
     let bundle_json = crate::sync_bundle::encrypt_sync_bundle(&payload, &passphrase)?;
     if bundle_json.len() > crate::sync_bundle::MAX_SYNC_BODY_BYTES {
-      return Err("加密备份超过 16 MB 导入上限，请分批选择账号导出".to_string());
+      return Err("加密备份超过 128 MB 导入上限，请分批选择账号导出".to_string());
     }
     let filename = format!("account-manager-sync-{}.maam", now_ms() / 1000);
 

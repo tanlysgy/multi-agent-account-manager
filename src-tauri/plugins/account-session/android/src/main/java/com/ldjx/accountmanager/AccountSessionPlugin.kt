@@ -681,17 +681,22 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 val customTabPkg = runCatching {
                     CustomTabsClient.getPackageName(activity, null)
                 }.getOrNull()
-                val customTabsIntent = CustomTabsIntent.Builder()
-                    .setShowTitle(true)
-                    .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
-                    .setInstantAppsEnabled(false)
-                    .build()
                 if (!customTabPkg.isNullOrBlank()) {
+                    val customTabsIntent = CustomTabsIntent.Builder()
+                        .setShowTitle(true)
+                        .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
+                        .setInstantAppsEnabled(false)
+                        .build()
                     customTabsIntent.intent.`package` = customTabPkg
-                }
-                try {
-                    customTabsIntent.launchUrl(activity, uri)
-                } catch (_: Throwable) {
+                    try {
+                        customTabsIntent.launchUrl(activity, uri)
+                    } catch (_: Throwable) {
+                        val fallback = Intent(Intent.ACTION_VIEW, uri).apply {
+                            addCategory(Intent.CATEGORY_BROWSABLE)
+                        }
+                        activity.startActivity(fallback)
+                    }
+                } else {
                     val fallback = Intent(Intent.ACTION_VIEW, uri).apply {
                         addCategory(Intent.CATEGORY_BROWSABLE)
                     }
@@ -1060,18 +1065,23 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         thread {
             try {
                 val mediaCache = File(context.applicationInfo.dataDir, "media_cache").canonicalFile
+                val filesMediaCache = File(context.filesDir, "media_cache").canonicalFile
                 val staging = File(context.cacheDir, "download_staging").canonicalFile
                 val source = File(args.source).canonicalFile
-                require((source.parentFile == mediaCache || source.parentFile == staging) && source.isFile) {
+                require(
+                    (source.parentFile == mediaCache ||
+                        source.parentFile == filesMediaCache ||
+                        source.parentFile == staging) && source.isFile
+                ) {
                     AccountSessionLanguage.text("缓存文件不存在", "Cached file not found")
                 }
                 val saved = AndroidDownloads.save(context, args.filename, args.mimeType) { out ->
                     source.inputStream().use { input -> input.copyTo(out) }
                 }
-                val location = if (saved.publicDownloads) {
-                    "Download/${saved.filename}"
-                } else {
-                    saved.directory?.resolve(saved.filename)?.absolutePath ?: saved.filename
+                val location = when {
+                    saved.inGallery -> "Pictures/Diehao/${saved.filename}"
+                    saved.publicDownloads -> "Download/${saved.filename}"
+                    else -> saved.directory?.resolve(saved.filename)?.absolutePath ?: saved.filename
                 }
                 invoke.resolve(JSObject().apply { put("location", location) })
             } catch (error: Exception) {

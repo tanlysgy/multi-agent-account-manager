@@ -1562,6 +1562,7 @@ mod macos_traffic_lights {
     center_y: f64,
     installed: bool,
     in_fullscreen: bool,
+    pending_async: bool,
     observers: Vec<usize>,
     close_observer: Option<usize>,
   }
@@ -1678,6 +1679,95 @@ mod macos_traffic_lights {
     }
   }
 
+  unsafe fn schedule_async_apply(win_key: usize) {
+    if MainThreadMarker::new().is_none() || IN_REPOSITION.with(|f| f.get()) {
+      return;
+    }
+    let should_schedule = STATES.with(|cell| {
+      let Ok(mut map) = cell.try_borrow_mut() else {
+        return false;
+      };
+      let Some(state) = map.get_mut(&win_key) else {
+        return false;
+      };
+      if state.in_fullscreen || state.pending_async {
+        return false;
+      }
+      state.pending_async = true;
+      true
+    });
+    if !should_schedule {
+      return;
+    }
+    let run_loop: *mut AnyObject = msg_send![class!(NSRunLoop), mainRunLoop];
+    if run_loop.is_null() {
+      STATES.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+          if let Some(state) = map.get_mut(&win_key) {
+            state.pending_async = false;
+          }
+        }
+      });
+      return;
+    }
+    let common_mode = NSString::from_str("kCFRunLoopCommonModes");
+    let modes: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: &*common_mode];
+    let block = block2::RcBlock::new(move || {
+      let _ = catch_unwind(AssertUnwindSafe(|| {
+        if MainThreadMarker::new().is_none() {
+          return;
+        }
+        let action: Option<(Retained<AnyObject>, f64, f64)> = STATES.with(|cell| {
+          let Ok(mut map) = cell.try_borrow_mut() else {
+            return None;
+          };
+          let state = map.get_mut(&win_key)?;
+          state.pending_async = false;
+          if state.in_fullscreen {
+            return None;
+          }
+          let win = state.window.load()?;
+          Some((win, state.x, state.center_y))
+        });
+        if let Some((win, tx, ty)) = action {
+          unsafe { apply_layout(Retained::as_ptr(&win) as *mut AnyObject, tx, ty) };
+        }
+      }));
+    });
+    let _: () = msg_send![run_loop, performInModes: modes, block: &*block];
+  }
+
+  unsafe fn register_frame_observer(
+    center: *mut AnyObject,
+    view: *mut AnyObject,
+    win_key: usize,
+  ) -> Option<usize> {
+    if view.is_null() {
+      return None;
+    }
+    let _: () = msg_send![view, setPostsFrameChangedNotifications: objc2::runtime::Bool::YES];
+    let ns_name = NSString::from_str("NSViewFrameDidChangeNotification");
+    let block = block2::RcBlock::new(move |_note: *mut AnyObject| {
+      let _ = catch_unwind(AssertUnwindSafe(|| {
+        unsafe { schedule_async_apply(win_key) };
+      }));
+    });
+    let null_queue: *mut AnyObject = std::ptr::null_mut();
+    let token: *mut AnyObject = msg_send![
+      center,
+      addObserverForName: &*ns_name,
+      object: view,
+      queue: null_queue,
+      usingBlock: &*block
+    ];
+    if token.is_null() {
+      None
+    } else {
+      let _: *mut AnyObject = msg_send![token, retain];
+      Some(token as usize)
+    }
+  }
+
   unsafe fn register_window_observer(
     center: *mut AnyObject,
     main_queue: *mut AnyObject,
@@ -1714,7 +1804,10 @@ mod macos_traffic_lights {
           Some((win, state.x, state.center_y))
         });
         if let Some((win, tx, ty)) = action {
-          unsafe { apply_layout(Retained::as_ptr(&win) as *mut AnyObject, tx, ty) };
+          unsafe {
+            apply_layout(Retained::as_ptr(&win) as *mut AnyObject, tx, ty);
+            schedule_async_apply(win_key);
+          }
         }
       }));
     });
@@ -1749,6 +1842,7 @@ mod macos_traffic_lights {
         center_y,
         installed: false,
         in_fullscreen: false,
+        pending_async: false,
         observers: Vec::new(),
         close_observer: None,
       });
@@ -1780,6 +1874,19 @@ mod macos_traffic_lights {
         ] {
           if let Some(tok) = register_window_observer(center, main_queue, notif, ns_window, win_key, mode) {
             tokens.push(tok);
+          }
+        }
+        let close: *mut AnyObject = msg_send![ns_window, standardWindowButton: 0usize];
+        if !close.is_null() {
+          if let Some(tok) = register_frame_observer(center, close, win_key) {
+            tokens.push(tok);
+          }
+          let titlebar_view: *mut AnyObject = msg_send![close, superview];
+          if !titlebar_view.is_null() {
+            let titlebar_container: *mut AnyObject = msg_send![titlebar_view, superview];
+            if let Some(tok) = register_frame_observer(center, titlebar_container, win_key) {
+              tokens.push(tok);
+            }
           }
         }
 
@@ -1840,6 +1947,7 @@ mod macos_traffic_lights {
     });
     if !in_fs {
       apply_layout(ns_window, x, center_y);
+      schedule_async_apply(win_key);
     }
   }
 }
@@ -5169,6 +5277,111 @@ pub async fn authenticate_macos_web_session(
 }
 
 #[cfg(windows)]
+pub fn windows_manager_sw_flag_path(base_dir: &std::path::Path) -> std::path::PathBuf {
+  base_dir.join("manager-webview2-sw-render.flag")
+}
+
+#[cfg(windows)]
+pub fn windows_manager_should_use_sw_render(base_dir: &std::path::Path) -> bool {
+  let flag_path = windows_manager_sw_flag_path(base_dir);
+  if let Ok(v) = std::env::var("MAAM_WEBVIEW2_SW") {
+    match v.trim().to_ascii_lowercase().as_str() {
+      "1" | "true" | "yes" => return true,
+      "0" | "false" | "no" => {
+        let _ = std::fs::remove_file(&flag_path);
+        return false;
+      }
+      _ => {}
+    }
+  }
+  if let Ok(meta) = std::fs::metadata(&flag_path) {
+    if let Ok(modified) = meta.modified() {
+      if let Ok(age) = std::time::SystemTime::now().duration_since(modified) {
+        if age > std::time::Duration::from_secs(7 * 24 * 3600) {
+          let _ = std::fs::remove_file(&flag_path);
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  false
+}
+
+#[cfg(windows)]
+pub fn windows_manager_webview_args(software_render: bool) -> String {
+  if software_render {
+    "--disable-gpu --disable-gpu-compositing --disable-renderer-accessibility --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion".to_string()
+  } else {
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion".to_string()
+  }
+}
+
+#[cfg(windows)]
+pub fn attach_windows_manager_recovery(webview: &tauri::Webview, sw_flag_path: std::path::PathBuf) {
+  let _ = webview.with_webview(move |pwv| unsafe {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Arc;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+      COREWEBVIEW2_PROCESS_FAILED_KIND,
+      COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+      COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
+      COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+      COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+    };
+    use webview2_com::ProcessFailedEventHandler;
+
+    let controller = pwv.controller();
+    let _ = controller.SetIsVisible(true);
+    if let Ok(core) = controller.CoreWebView2() {
+      let reload_count = Arc::new(AtomicU8::new(0));
+      let reload_count_cb = Arc::clone(&reload_count);
+      let flag_cb = sw_flag_path.clone();
+      let handler = ProcessFailedEventHandler::create(Box::new(move |view, args| {
+        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(-1);
+        if let Some(a) = args {
+          let _ = unsafe { a.ProcessFailedKind(&mut kind) };
+        }
+        let is_fatal_render_or_gpu = kind
+          == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+          || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+          || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
+          || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED;
+        if is_fatal_render_or_gpu {
+          if let Some(parent) = flag_cb.parent() {
+            let _ = std::fs::create_dir_all(parent);
+          }
+          let _ = std::fs::write(&flag_cb, b"1");
+          if kind != COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED
+            && reload_count_cb.fetch_add(1, Ordering::SeqCst) < 3
+          {
+            if let Some(v) = view {
+              unsafe {
+                let _ = v.Reload();
+              }
+            }
+          }
+        }
+        Ok(())
+      }));
+      let mut token = 0i64;
+      let _ = core.add_ProcessFailed(&handler, &mut token);
+    }
+  });
+}
+
+#[cfg(windows)]
+pub fn force_show_and_reload_windows_webview(webview: &tauri::Webview) {
+  let _ = webview.with_webview(|pwv| unsafe {
+    let controller = pwv.controller();
+    let _ = controller.SetIsVisible(true);
+    if let Ok(core) = controller.CoreWebView2() {
+      let _ = core.Reload();
+    }
+  });
+}
+
+#[cfg(windows)]
 pub fn lock_windows_manager_webview_zoom(webview: &tauri::Webview, initial_zoom: f64) {
   let clamped_zoom = initial_zoom.clamp(0.7, 1.5);
   let _ = webview.with_webview(move |pwv| unsafe {
@@ -5568,7 +5781,7 @@ where
 const PROXY_LATENCY_PROBE_URLS: [&str; 3] = [
   "http://www.gstatic.com/generate_204",
   "http://cp.cloudflare.com/generate_204",
-  "https://cp.cloudflare.com/generate_204",
+  "http://connectivitycheck.gstatic.com/generate_204",
 ];
 
 async fn probe_generate_204(
@@ -6302,6 +6515,6 @@ Set-Cookie: hostonly=2; Expires=Wed, 15-Nov-23 00:13:20 GMT; Path=/";
   fn proxy_latency_probe_urls_start_with_http_generate_204() {
     assert_eq!(PROXY_LATENCY_PROBE_URLS[0], "http://www.gstatic.com/generate_204");
     assert_eq!(PROXY_LATENCY_PROBE_URLS[1], "http://cp.cloudflare.com/generate_204");
-    assert_eq!(PROXY_LATENCY_PROBE_URLS[2], "https://cp.cloudflare.com/generate_204");
+    assert_eq!(PROXY_LATENCY_PROBE_URLS[2], "http://connectivitycheck.gstatic.com/generate_204");
   }
 }

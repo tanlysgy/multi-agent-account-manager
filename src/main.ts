@@ -1206,6 +1206,84 @@ function inferImageMimeFromName(name: string): string | null {
   return map[ext] ?? null;
 }
 
+function isHeicMimeOrName(name: string, mime: string): boolean {
+  const m = mime.trim().toLowerCase();
+  if (m === "image/heic" || m === "image/heif" || m === "image/heic-sequence" || m === "image/heif-sequence") {
+    return true;
+  }
+  const lower = name.trim().toLowerCase();
+  return lower.endsWith(".heic") || lower.endsWith(".heif");
+}
+
+function replaceExtWithJpg(name: string): string {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? `${name.slice(0, dot)}.jpg` : `${name || "image"}.jpg`;
+}
+
+function canPreviewImageMime(mime: string, platform: string): boolean {
+  const m = mime.trim().toLowerCase();
+  if (m === "image/heic" || m === "image/heif") {
+    return platform === "macos" || platform === "ios";
+  }
+  return m.startsWith("image/");
+}
+
+function convertBlobToJpegInBrowser(file: Blob): Promise<{ dataUrl: string; base64: string; size: number } | null> {
+  return new Promise((resolve) => {
+    const objUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h) {
+          URL.revokeObjectURL(objUrl);
+          resolve(null);
+          return;
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          URL.revokeObjectURL(objUrl);
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
+        URL.revokeObjectURL(objUrl);
+        if (!dataUrl.startsWith("data:image/jpeg;base64,")) {
+          resolve(null);
+          return;
+        }
+        const base64 = dataUrl.slice("data:image/jpeg;base64,".length);
+        resolve({
+          dataUrl,
+          base64,
+          size: Math.floor((base64.length * 3) / 4),
+        });
+      } catch {
+        URL.revokeObjectURL(objUrl);
+        resolve(null);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objUrl);
+      resolve(null);
+    };
+    img.src = objUrl;
+  });
+}
+
+function hasTransferFiles(dt: DataTransfer | null): boolean {
+  if (!dt) return false;
+  if (dt.files && dt.files.length > 0) return true;
+  if (dt.items && Array.from(dt.items).some((it) => it.kind === "file")) return true;
+  if (dt.types && Array.from(dt.types).includes("Files")) return true;
+  return false;
+}
+
 function extractClipboardFiles(cd: DataTransfer | null): File[] {
   if (!cd) return [];
   const raw: File[] = [];
@@ -1213,21 +1291,69 @@ function extractClipboardFiles(cd: DataTransfer | null): File[] {
     for (const item of Array.from(cd.items)) {
       if (item.kind === "file") {
         const f = item.getAsFile();
-        if (f) raw.push(f);
+        if (f && (f.size > 0 || f.name.trim().length > 0)) {
+          raw.push(f);
+        }
       }
     }
   }
   if (raw.length === 0 && cd.files?.length) {
-    raw.push(...Array.from(cd.files));
+    for (const f of Array.from(cd.files)) {
+      if (f && (f.size > 0 || f.name.trim().length > 0)) {
+        raw.push(f);
+      }
+    }
   }
   return raw.map((f, idx) => {
-    if (f.name && f.name.trim()) return f;
-    const ext = (f.type.split("/")[1] || "png").split(";")[0].trim() || "png";
-    return new File([f], `pasted-${Date.now()}-${idx}.${ext}`, {
-      type: f.type || "image/png",
+    const trimmedName = (f.name || "").trim();
+    const hasExt = trimmedName.includes(".") && !trimmedName.endsWith(".");
+    const rawSub = (f.type.split("/")[1] || "png").split(";")[0].trim().toLowerCase();
+    const ext = rawSub === "jpeg" ? "jpg" : rawSub || "png";
+    if (trimmedName && hasExt) return f;
+    const finalName = trimmedName ? `${trimmedName}.${ext}` : `screenshot-${Date.now()}-${idx}.${ext}`;
+    return new File([f], finalName, {
+      type: f.type || inferImageMimeFromName(finalName) || "image/png",
     });
   });
 }
+
+function bindComposerDropZone(stageEl: HTMLElement | null, onFiles: (files: File[]) => void): void {
+  if (!stageEl) return;
+  let dragDepth = 0;
+  stageEl.addEventListener("dragenter", (ev) => {
+    if (!hasTransferFiles(ev.dataTransfer)) return;
+    ev.preventDefault();
+    dragDepth += 1;
+    stageEl.classList.add("chat-drop-active");
+  });
+  stageEl.addEventListener("dragover", (ev) => {
+    if (!hasTransferFiles(ev.dataTransfer)) return;
+    ev.preventDefault();
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
+    stageEl.classList.add("chat-drop-active");
+  });
+  stageEl.addEventListener("dragleave", (ev) => {
+    if (!stageEl.classList.contains("chat-drop-active")) return;
+    if (ev.relatedTarget && stageEl.contains(ev.relatedTarget as Node)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      stageEl.classList.remove("chat-drop-active");
+    }
+  });
+  stageEl.addEventListener("drop", (ev) => {
+    dragDepth = 0;
+    stageEl.classList.remove("chat-drop-active");
+    if (!hasTransferFiles(ev.dataTransfer)) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const dropped = extractClipboardFiles(ev.dataTransfer);
+    if (dropped.length > 0) {
+      onFiles(dropped);
+    }
+  });
+}
+
+let activeComposerPasteHandler: ((ev: ClipboardEvent) => void) | null = null;
 
 function readFileAsBase64(file: File): Promise<{ dataUrl: string; base64: string }> {
   return new Promise((resolve, reject) => {
@@ -3116,7 +3242,7 @@ function isDesktopSplitWorkspaceActive(): boolean {
   if (!snapshot || isMobilePlatform(snapshot.platform)) return false;
   if (desktopSocialSwitchMode === "rail") return false;
   const splitTab = findSplitExtensionTab();
-  if (!splitTab || desktopTab === splitTab.id || findDesktopExtensionTab(desktopTab)?.fullWidthStage) {
+  if (!splitTab || desktopTab !== "chats") {
     return false;
   }
   return window.innerWidth >= 880;
@@ -3138,7 +3264,7 @@ function setDesktopSplitViewMode(next: DesktopSplitViewMode): void {
     return;
   }
   const splitTab = findSplitExtensionTab();
-  if ((splitTab && desktopTab === splitTab.id) || findDesktopExtensionTab(desktopTab)?.fullWidthStage) {
+  if (desktopTab !== "chats") {
     changeDesktopTab("chats");
   }
   desktopSplitViewMode = next;
@@ -3169,7 +3295,7 @@ function computeDesktopSplitLayout(): {
     };
   }
   const leftVisible = isDesktopSplitLeftVisible();
-  const leftW = leftVisible ? getDesktopLeftPaneWidth() : getEffectiveRailWidth();
+  const leftW = leftVisible ? getDesktopLeftPaneWidth() : 0;
   const minStageW = leftVisible ? 280 : 0;
   const availWithList = window.innerWidth - leftW - minStageW - rightRailSpace - 230;
   const effectiveListVisible = desktopSplitSocialListVisible && availWithList >= 260;
@@ -4254,7 +4380,7 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
         hasAlert: Boolean(item.hasAlert),
       }))
     : aiPills.map((p) => {
-    const active = desktopTab === "chats" && effectiveAiFilter === p.id;
+    const active = desktopTab === "chats" && isDesktopSplitLeftVisible() && effectiveAiFilter === p.id;
     const prov =
       p.id !== "all" && p.id !== "group" && p.id !== "external"
         ? state.providers.find((x) => x.id === p.id)
@@ -4428,7 +4554,9 @@ function renderDesktopSplitRightRail(
     socialExtTab.railAriaLabel?.(splitExtCtx) || socialExtTab.label(splitExtCtx);
   const expandIcon = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`;
   const mergeLeftIcon = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/><polyline points="16 9 13 12 16 15"/></svg>`;
+  const leftVisible = isDesktopSplitLeftVisible();
   const rightVisible = isDesktopSplitRightVisible();
+  const expandTip = leftVisible ? tHtml("全屏查看社交平台") : tHtml("切回左右分屏");
   return `
     <aside class="wx-rail wx-split-right-rail lg-dock-rail" data-wx-drag="1">
       <button class="wx-rail-dock-toggle" data-toggle-social-rail-dock="rail" title="${tHtml("收归到左侧栏（合并双侧栏）")}" aria-label="${tHtml("收归到左侧栏")}" type="button">${mergeLeftIcon}</button>
@@ -4443,13 +4571,18 @@ function renderDesktopSplitRightRail(
         <button id="fp-split-rail-edit-btn" class="wx-rail-util-btn" title="${tHtml("编辑当前社交账号")}" aria-label="${tHtml("编辑当前社交账号")}" type="button">
           ${ICON_EDIT}
         </button>
-        <button id="fp-split-rail-expand-btn" class="wx-rail-util-btn" title="${tHtml("全屏查看社交平台")}" aria-label="${tHtml("全屏查看社交平台")}" type="button">
+        <button id="fp-split-rail-expand-btn" class="wx-rail-util-btn ${!leftVisible ? "active" : ""}" title="${expandTip}" aria-label="${expandTip}" type="button">
           ${expandIcon}
         </button>
         ${
-          rightVisible
-            ? `<button class="wx-rail-util-btn" data-collapse-split-side="right" title="${tHtml("收起右侧内容")}" aria-label="${tHtml("收起右侧内容")}" type="button">${ICON_PANEL_RIGHT_CLOSE}</button>`
-            : `<button class="wx-rail-util-btn active" data-expand-split-side="right" title="${tHtml("展开右侧社交内容")}" aria-label="${tHtml("展开右侧社交内容")}" type="button">${ICON_PANEL_RIGHT_OPEN}</button>`
+          !leftVisible
+            ? `<button id="settings-btn" class="wx-rail-util-btn ${_state.globalShortcutError || updateState.result?.hasUpdate ? "has-warn" : ""}" title="${_state.globalShortcutError ? escapeHtml(_state.globalShortcutError) : t("设置与外观")}" type="button">
+                 ${ICON_SETTINGS}
+                 ${_state.globalShortcutError || updateState.result?.hasUpdate ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}
+               </button>`
+            : rightVisible
+              ? `<button class="wx-rail-util-btn" data-collapse-split-side="right" title="${tHtml("收起右侧内容")}" aria-label="${tHtml("收起右侧内容")}" type="button">${ICON_PANEL_RIGHT_CLOSE}</button>`
+              : `<button class="wx-rail-util-btn active" data-expand-split-side="right" title="${tHtml("展开右侧社交内容")}" aria-label="${tHtml("展开右侧社交内容")}" type="button">${ICON_PANEL_RIGHT_OPEN}</button>`
         }
       </div>
     </aside>
@@ -4494,15 +4627,16 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
   const extTabs = getDesktopExtensionTabs().filter((tab) => tab.id !== rawSplitTab?.id);
   const splitExtTab = findSplitExtensionTab();
   const activeExtTab = findDesktopExtensionTab(desktopTab);
+  const splitSegActive = desktopTab === "chats";
   const splitModeControlHtml = !splitExtTab || activeExtTab?.fullWidthStage || desktopSocialSwitchMode === "rail"
     ? ""
     : desktopTab === splitExtTab.id
       ? `<button class="lg-topbar-chip" data-split-view-mode="both" title="${tHtml("回到左右分屏")}" type="button">${tHtml("分屏")}</button>`
       : `
         <div class="glass-seg-pill wx-split-mode-seg" role="group" aria-label="${tHtml("分屏布局")}">
-          <button class="glass-seg-btn ${desktopSplitViewMode === "left" ? "active" : ""}" data-split-view-mode="left" title="${tHtml("仅看左侧 AI（收起右侧）")}" type="button">${tHtml("助手")}</button>
-          <button class="glass-seg-btn ${desktopSplitViewMode === "both" ? "active" : ""}" data-split-view-mode="both" title="${tHtml("左右分屏并行")}" type="button">${tHtml("分屏")}</button>
-          <button class="glass-seg-btn ${desktopSplitViewMode === "right" ? "active" : ""}" data-split-view-mode="right" title="${tHtml("仅看右侧内容（收起左侧）")}" type="button">${escapeHtml(t(splitExtTab.railLabel?.(extCtx) ?? splitExtTab.label(extCtx)))}</button>
+          <button class="glass-seg-btn ${splitSegActive && desktopSplitViewMode === "left" ? "active" : ""}" data-split-view-mode="left" title="${tHtml("仅看左侧 AI（收起右侧）")}" type="button">${tHtml("助手")}</button>
+          <button class="glass-seg-btn ${splitSegActive && desktopSplitViewMode === "both" ? "active" : ""}" data-split-view-mode="both" title="${tHtml("左右分屏并行")}" type="button">${tHtml("分屏")}</button>
+          <button class="glass-seg-btn ${splitSegActive && desktopSplitViewMode === "right" ? "active" : ""}" data-split-view-mode="right" title="${tHtml("仅看右侧内容（收起左侧）")}" type="button">${escapeHtml(t(splitExtTab.railLabel?.(extCtx) ?? splitExtTab.label(extCtx)))}</button>
         </div>
       `;
   const extTabsHtml = extTabs
@@ -4855,14 +4989,14 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       activityMs,
       html: `
         <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
-          <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
-            ${(() => {
-              const av = resolveAccountAvatarUrl(acc);
-              return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
-            })()}
+          ${(() => {
+            const av = resolveAccountAvatarUrl(acc);
+            return `<div class="wx-chat-avatar ${av ? "has-photo" : ""} ${isAlertSub ? "warn" : ""}">
+            ${av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`}
             <span class="wx-micro-badge">${renderProviderLogo(prov, "wx-micro-logo")}</span>
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : renderPresencePip(presence)}
-          </div>
+          </div>`;
+          })()}
           <div class="wx-chat-body">
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
@@ -5091,13 +5225,13 @@ function renderDesktopContactsTab(
                             ].filter(Boolean);
                             return `
                               <div class="wx-contact-row account-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" ${canReorderAccs ? `draggable="true"` : ""}>
-                                <div class="wx-contact-avatar ${isAlertSub ? "warn" : ""}">
-                                  ${(() => {
-                                    const av = resolveAccountAvatarUrl(acc);
-                                    return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
-                                  })()}
+                                ${(() => {
+                                  const av = resolveAccountAvatarUrl(acc);
+                                  return `<div class="wx-contact-avatar ${av ? "has-photo" : ""} ${isAlertSub ? "warn" : ""}">
+                                  ${av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`}
                                   ${renderPresencePip(presence)}
-                                </div>
+                                </div>`;
+                                })()}
                                 <div class="wx-contact-meta">
                                   <div class="wx-contact-name-row">
                                     <span class="wx-contact-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
@@ -5614,13 +5748,13 @@ function renderDesktopDetailDrawer(
                 const mPresence = accRec ? resolveAccountPresence(state, accRec) : null;
                 return `
                   <button class="wx-drawer-grid-item" ${memberAttr} title="${escapeHtml(`${meta.alias} (${meta.providerShort})${role ? ` · ${role}` : ""}`)}" type="button">
-                    <span class="wx-drawer-grid-avatar">
-                      ${(() => {
-                        const av = resolveAccountAvatarUrl(accRec);
-                        return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(ch.toUpperCase())}" />` : `<span>${escapeHtml(ch.toUpperCase())}</span>`;
-                      })()}
+                    ${(() => {
+                      const av = resolveAccountAvatarUrl(accRec);
+                      return `<span class="wx-drawer-grid-avatar ${av ? "has-photo" : ""}">
+                      ${av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(ch.toUpperCase())}" />` : `<span>${escapeHtml(ch.toUpperCase())}</span>`}
                       ${mPresence ? renderPresencePip(mPresence) : ""}
-                    </span>
+                    </span>`;
+                    })()}
                     <span class="wx-drawer-grid-name">${escapeHtml(meta.alias)}</span>
                   </button>
                 `;
@@ -6501,19 +6635,72 @@ function isApngDataUrl(dataUrl: string): boolean {
   }
 }
 
+function drawImageSteppedSquare(
+  src: CanvasImageSource,
+  sw: number,
+  sh: number,
+  targetSize: number
+): HTMLCanvasElement {
+  const side = Math.min(sw, sh);
+  const sx = (sw - side) / 2;
+  const sy = (sh - side) / 2;
+  let curSize = side;
+  let curCanvas: HTMLCanvasElement | null = null;
+  if (curSize > targetSize * 2) {
+    let step = Math.max(targetSize, Math.round(curSize / 2));
+    const first = document.createElement("canvas");
+    first.width = step;
+    first.height = step;
+    const fCtx = first.getContext("2d");
+    if (fCtx) {
+      fCtx.imageSmoothingEnabled = true;
+      fCtx.imageSmoothingQuality = "high";
+      fCtx.drawImage(src, sx, sy, side, side, 0, 0, step, step);
+      curCanvas = first;
+      curSize = step;
+      while (curSize > targetSize * 2) {
+        step = Math.max(targetSize, Math.round(curSize / 2));
+        const next = document.createElement("canvas");
+        next.width = step;
+        next.height = step;
+        const nCtx = next.getContext("2d");
+        if (!nCtx) break;
+        nCtx.imageSmoothingEnabled = true;
+        nCtx.imageSmoothingQuality = "high";
+        nCtx.drawImage(curCanvas, 0, 0, curSize, curSize, 0, 0, step, step);
+        curCanvas = next;
+        curSize = step;
+      }
+    }
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = targetSize;
+  canvas.height = targetSize;
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    if (curCanvas) {
+      ctx.drawImage(curCanvas, 0, 0, curSize, curSize, 0, 0, targetSize, targetSize);
+    } else {
+      ctx.drawImage(src, sx, sy, side, side, 0, 0, targetSize, targetSize);
+    }
+  }
+  return canvas;
+}
+
 function processMuseCutoutAvatarAsync(rawUrl: string): void {
   if (cutoutAvatarCache.has(rawUrl) || cutoutAvatarPending.has(rawUrl)) return;
   cutoutAvatarPending.add(rawUrl);
   const img = new Image();
   img.onload = () => {
     try {
-      const size = 72;
-      const canvas = document.createElement("canvas");
-      canvas.width = size;
-      canvas.height = size;
+      const nw = img.naturalWidth || img.width || 192;
+      const nh = img.naturalHeight || img.height || 192;
+      const size = Math.max(128, Math.min(256, Math.min(nw, nh)));
+      const canvas = drawImageSteppedSquare(img, nw, nh, size);
       const ctx = canvas.getContext("2d");
       if (!ctx) throw new Error("no ctx");
-      ctx.drawImage(img, 0, 0, size, size);
       const imgData = ctx.getImageData(0, 0, size, size);
       const px = imgData.data;
       let borderTotal = 0;
@@ -6579,6 +6766,7 @@ function processMuseCutoutAvatarAsync(rawUrl: string): void {
           if (y > 0) pushIfBg(x, y - 1);
           if (y + 1 < size) pushIfBg(x, y + 1);
         }
+        const edgeRing = new Uint8Array(total);
         let minX = size, minY = size, maxX = -1, maxY = -1;
         for (let y = 0; y < size; y++) {
           for (let x = 0; x < size; x++) {
@@ -6591,9 +6779,29 @@ function processMuseCutoutAvatarAsync(rawUrl: string): void {
                 (y > 0 && visited[p - size]) ||
                 (y + 1 < size && visited[p + size]);
               if (touchesBg) {
+                edgeRing[p] = 1;
                 const maxC = Math.max(px[idx], px[idx + 1], px[idx + 2]);
-                if (maxC <= 38) {
-                  px[idx + 3] = Math.round(px[idx + 3] * Math.max(0.15, (maxC - 14) / 26));
+                if (maxC <= 46) {
+                  px[idx + 3] = Math.round(px[idx + 3] * Math.max(0.08, (maxC - 12) / 36));
+                }
+              }
+            }
+          }
+        }
+        for (let y = 0; y < size; y++) {
+          for (let x = 0; x < size; x++) {
+            const p = y * size + x;
+            const idx = p * 4;
+            if (!visited[p] && !edgeRing[p] && px[idx + 3] > 0) {
+              const nearEdge =
+                (x > 0 && edgeRing[p - 1]) ||
+                (x + 1 < size && edgeRing[p + 1]) ||
+                (y > 0 && edgeRing[p - size]) ||
+                (y + 1 < size && edgeRing[p + size]);
+              if (nearEdge) {
+                const maxC = Math.max(px[idx], px[idx + 1], px[idx + 2]);
+                if (maxC <= 32) {
+                  px[idx + 3] = Math.round(px[idx + 3] * Math.max(0.45, (maxC - 8) / 28));
                 }
               }
             }
@@ -6611,6 +6819,8 @@ function processMuseCutoutAvatarAsync(rawUrl: string): void {
         outCanvas.height = size;
         const outCtx = outCanvas.getContext("2d");
         if (outCtx && maxX >= minX && maxY >= minY) {
+          outCtx.imageSmoothingEnabled = true;
+          outCtx.imageSmoothingQuality = "high";
           const cx = (minX + maxX + 1) / 2;
           const cy = (minY + maxY + 1) / 2;
           const span = Math.max(maxX - minX + 1, maxY - minY + 1, Math.round(size * 0.4));
@@ -6624,7 +6834,7 @@ function processMuseCutoutAvatarAsync(rawUrl: string): void {
           const sh = Math.max(1, sy1 - sy0);
           const scale = size / padSpan;
           outCtx.drawImage(canvas, sx0, sy0, sw, sh, (sx0 - (cx - half)) * scale, (sy0 - (cy - half)) * scale, sw * scale, sh * scale);
-          const encoded = outCanvas.toDataURL("image/webp", 0.86) || outCanvas.toDataURL("image/png");
+          const encoded = outCanvas.toDataURL("image/webp", 0.92) || outCanvas.toDataURL("image/png");
           if (encoded.startsWith("data:image/")) outUrl = encoded;
         }
       }
@@ -8519,8 +8729,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="sync-section">
             <div class="sync-section-title">${tHtml("导入并解密备份")}</div>
             <input id="sync-file-picker" class="sync-file-input" type="file" accept=".maam,.json,application/json,text/plain" ${busyAny ? "disabled" : ""} />
-            ${modal.fileImportFileName ? `<div class="modal-hint">${tHtml("已读取文件：{0}", escapeHtml(modal.fileImportFileName))}</div>` : ""}
-            <textarea id="sync-file-import-json" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml("或直接在此粘贴 .maam 加密备份全文")}" spellcheck="false" ${busyAny ? "disabled" : ""}>${escapeHtml(modal.fileImportJsonDraft)}</textarea>
+            ${modal.fileImportFileName ? `<div class="modal-hint">${tHtml("已读取文件：{0}", escapeHtml(modal.fileImportFileName))}${modal.fileImportJsonDraft.length > 262144 ? ` (${(modal.fileImportJsonDraft.length / (1024 * 1024)).toFixed(1)} MB)` : ""}</div>` : ""}
+            <textarea id="sync-file-import-json" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${modal.fileImportFileName && modal.fileImportJsonDraft.length > 262144 ? tHtml("已从文件载入大体积备份，直接输入口令点击「解密并导入」即可") : tHtml("或直接在此粘贴 .maam 加密备份全文")}" spellcheck="false" ${busyAny ? "disabled" : ""}>${modal.fileImportFileName && modal.fileImportJsonDraft.length > 262144 ? "" : escapeHtml(modal.fileImportJsonDraft)}</textarea>
             <div class="sync-inline-row">
               <input id="sync-file-import-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("输入备份时的解密口令")}" value="${escapeHtml(modal.fileImportPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
               <button id="sync-file-import-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.fileImportBusy ? t("导入中...") : t("解密并导入")}</button>
@@ -12220,14 +12430,14 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       activityMs,
       html: `
         <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
-          <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
-            ${(() => {
-              const av = resolveAccountAvatarUrl(acc);
-              return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" draggable="false" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
-            })()}
+          ${(() => {
+            const av = resolveAccountAvatarUrl(acc);
+            return `<div class="wx-chat-avatar ${av ? "has-photo" : ""} ${isAlertSub ? "warn" : ""}">
+            ${av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" draggable="false" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`}
             <span class="wx-micro-badge">${renderProviderLogo(prov, "wx-micro-logo")}</span>
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : renderPresencePip(presence)}
-          </div>
+          </div>`;
+          })()}
           <div class="wx-chat-body">
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
@@ -15369,7 +15579,7 @@ function renderGroupMessagesHtml(
                   <div class="group-auth-card">
                     <span>${escapeHtml(msg.error ? tBackend(msg.error) : t("检测到安全授权弹窗，请切到该账号确认后重试"))}</span>
                     <div class="group-error-ops">
-                      ${!unconfirmed ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
+                      <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}"${unconfirmed ? " data-force-retry" : ""} type="button">${tHtml("重试")}</button>
                       ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
                       ${senderKey ? `<button class="mini-btn warn-btn" type="button" ${jumpAttrs}>${tHtml("前往该账号授权 →")}</button>` : ""}
                     </div>
@@ -15380,7 +15590,7 @@ function renderGroupMessagesHtml(
                     <div class="group-error-box">
                       <span>${escapeHtml(tBackend(msg.error))}</span>
                       <div class="group-error-ops">
-                        ${!unconfirmed ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
+                        <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}"${unconfirmed ? " data-force-retry" : ""} type="button">${tHtml("重试")}</button>
                         ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
                         ${senderKey ? `<button class="mini-btn" type="button" ${jumpAttrs}>${meta?.isExternal ? t("检查配置") : t("前往查看")}</button>` : ""}
                       </div>
@@ -16161,24 +16371,24 @@ function render(): void {
         <div class="wx-top-edge-drag" data-wx-drag="1" aria-hidden="true"></div>
         ${renderDesktopTopCapsuleBar(snapshot)}
         <div class="wx-workspace-body">
-          ${renderDesktopLeftRail(snapshot)}
-          <div class="wx-seam-toggle-slot is-left">
-            ${
-              fullWidthExtStage
-                ? ""
-                : splitLeftVisible
-                  ? `<button class="wx-seam-toggle-btn is-left ${desktopSidebarLayout.listVisible ? "active" : ""}" data-toggle-desktop-pane="list" title="${desktopSidebarLayout.listVisible ? tHtml("收起左侧列表") : tHtml("展开左侧列表")}" aria-label="${desktopSidebarLayout.listVisible ? tHtml("收起左侧列表") : tHtml("展开左侧列表")}" aria-expanded="${desktopSidebarLayout.listVisible ? "true" : "false"}" type="button">
-                       <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>
-                     </button>`
-                  : `<button class="wx-seam-toggle-btn is-left" data-expand-split-side="left" title="${tHtml("展开左侧 AI 内容")}" aria-label="${tHtml("展开左侧 AI 内容")}" aria-expanded="false" type="button">
-                       <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>
-                     </button>`
-            }
-          </div>
+          ${splitLeftVisible ? renderDesktopLeftRail(snapshot) : ""}
+          ${
+            splitLeftVisible
+              ? `<div class="wx-seam-toggle-slot is-left">
+                  ${
+                    fullWidthExtStage
+                      ? ""
+                      : `<button class="wx-seam-toggle-btn is-left ${desktopSidebarLayout.listVisible ? "active" : ""}" data-toggle-desktop-pane="list" title="${desktopSidebarLayout.listVisible ? tHtml("收起左侧列表") : tHtml("展开左侧列表")}" aria-label="${desktopSidebarLayout.listVisible ? tHtml("收起左侧列表") : tHtml("展开左侧列表")}" aria-expanded="${desktopSidebarLayout.listVisible ? "true" : "false"}" type="button">
+                           <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>
+                         </button>`
+                  }
+                </div>`
+              : ""
+          }
           ${!fullWidthExtStage && splitLeftVisible ? renderDesktopMiddleColumn(snapshot, provider) : ""}
           ${splitLeftVisible ? renderDesktopStageArea(snapshot, provider, isGroupsView) : ""}
           ${
-            splitWorkspaceActive && socialExtTab?.renderSplitStage && splitExtCtx
+            splitWorkspaceActive && splitRightVisible && socialExtTab?.renderSplitStage && splitExtCtx
               ? (() => {
                   const { effectiveListVisible, minPaneW, splitWidth: effectiveSplitW } = computeDesktopSplitLayout();
                   const rightStageHtml = splitBothVisible
@@ -16189,19 +16399,13 @@ function render(): void {
                       </section>
                       ${renderDesktopSplitSocialListCol(socialExtTab, splitExtCtx)}
                     `
-                    : splitRightVisible
-                      ? `
-                        <section class="wx-split-social-pane is-expanded" style="flex:1 1 auto;width:auto;min-width:0;">
-                          ${socialExtTab.renderSplitStage(splitExtCtx)}
-                        </section>
-                        ${renderDesktopSplitSocialListCol(socialExtTab, splitExtCtx)}
-                      `
-                      : "";
-                  const rightSeamBtn = splitRightVisible
-                    ? `<button id="fp-split-seam-list-toggle-btn" class="wx-seam-toggle-btn is-right ${effectiveListVisible ? "active" : ""}" data-toggle-split-social-list="1" title="${effectiveListVisible ? tHtml("收起社交账号列表") : tHtml("展开社交账号列表")}" aria-label="${effectiveListVisible ? tHtml("收起社交账号列表") : tHtml("展开社交账号列表")}" aria-expanded="${effectiveListVisible ? "true" : "false"}" type="button">
-                         <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 6 9 12 15 18"/></svg>
-                       </button>`
-                    : `<button id="fp-split-seam-list-toggle-btn" class="wx-seam-toggle-btn is-right" data-expand-split-side="right" title="${tHtml("展开右侧社交内容")}" aria-label="${tHtml("展开右侧社交内容")}" aria-expanded="false" type="button">
+                    : `
+                      <section class="wx-split-social-pane is-expanded" style="flex:1 1 0%;width:auto;min-width:0;">
+                        ${socialExtTab.renderSplitStage(splitExtCtx)}
+                      </section>
+                      ${renderDesktopSplitSocialListCol(socialExtTab, splitExtCtx)}
+                    `;
+                  const rightSeamBtn = `<button id="fp-split-seam-list-toggle-btn" class="wx-seam-toggle-btn is-right ${effectiveListVisible ? "active" : ""}" data-toggle-split-social-list="1" title="${effectiveListVisible ? tHtml("收起社交账号列表") : tHtml("展开社交账号列表")}" aria-label="${effectiveListVisible ? tHtml("收起社交账号列表") : tHtml("展开社交账号列表")}" aria-expanded="${effectiveListVisible ? "true" : "false"}" type="button">
                          <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 6 9 12 15 18"/></svg>
                        </button>`;
                   return `
@@ -16453,6 +16657,7 @@ function bindGroupMessageRegionEvents(
         groupId: state.activeGroupId,
         msgId,
         resumeCommander: btn.hasAttribute("data-continue-commander"),
+        forceRetry: btn.hasAttribute("data-force-retry"),
       });
     });
   });
@@ -17165,17 +17370,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!next) return;
       trackFeature(`tab.${next}`);
       changeDesktopTab(next);
-      const splitTab = findSplitExtensionTab();
-      if ((!splitTab || next !== splitTab.id) && desktopSplitViewMode === "right") {
-        desktopSplitViewMode = "both";
-        saveDesktopSplitSocialState();
-      }
       desktopRailAiPage = 0;
       desktopQuickMenuOpen = false;
       const extTab = findDesktopExtensionTab(next);
       if (extTab && snapshot) {
         extTab.onSelect?.(buildDesktopExtensionContext(snapshot));
       }
+      lastSyncedDesktopLayoutKey = "";
       syncDesktopOverlayActive();
       rerenderPreservingScroll();
       syncDesktopLeftPaneWidthToBackend(true);
@@ -17246,15 +17447,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#fp-split-rail-expand-btn")?.addEventListener("click", () => {
     if (!snapshot || isMobilePlatform(snapshot.platform)) return;
-    const socialTab = findSplitExtensionTab();
-    if (!socialTab) return;
-    changeDesktopTab(socialTab.id);
-    saveDesktopSplitSocialState();
-    socialTab.onSelect?.(buildDesktopExtensionContext(snapshot));
-    lastSyncedDesktopLayoutKey = "";
-    syncDesktopOverlayActive();
-    rerenderPreservingScroll();
-    syncDesktopLeftPaneWidthToBackend(true);
+    setDesktopSplitViewMode(desktopSplitViewMode === "right" ? "both" : "right");
   });
 
   const splitResizerEl = document.querySelector<HTMLElement>("#wx-split-resizer");
@@ -18426,6 +18619,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         groupId: state.activeGroupId,
         msgId,
         resumeCommander: btn.hasAttribute("data-continue-commander"),
+        forceRetry: btn.hasAttribute("data-force-retry"),
       });
     });
   });
@@ -19084,13 +19278,54 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
         const { dataUrl, base64 } = await readFileAsBase64(file);
         const fallbackExt = isImg ? "png" : "bin";
+        let finalName = file.name || `${isImg ? "image" : "file"}-${Date.now()}.${fallbackExt}`;
+        let finalMime = isImg && !lowerMime.startsWith("image/") ? inferredImgMime || "image/png" : mime;
+        let finalSize = file.size;
+        let finalBase64 = base64;
+        let finalPreview: string | undefined =
+          canPreviewImageMime(finalMime, state.platform) && file.size <= 12 * 1024 * 1024
+            ? dataUrl
+            : undefined;
+
+        if (isHeicMimeOrName(finalName, finalMime)) {
+          let converted = false;
+          if (!isMobilePlatform(state.platform)) {
+            try {
+              const nativeRes = await invoke<PickedLocalAttachment | null>("convert_heic_to_jpeg", {
+                name: finalName,
+                dataBase64: base64,
+              });
+              if (nativeRes && nativeRes.dataBase64) {
+                finalName = nativeRes.name;
+                finalMime = nativeRes.mimeType;
+                finalSize = nativeRes.size;
+                finalBase64 = nativeRes.dataBase64;
+                finalPreview = nativeRes.previewDataUrl;
+                converted = true;
+              }
+            } catch {
+              // fall through to browser decode or original HEIC
+            }
+          }
+          if (!converted) {
+            const browserRes = await convertBlobToJpegInBrowser(file);
+            if (browserRes) {
+              finalName = replaceExtWithJpg(finalName);
+              finalMime = "image/jpeg";
+              finalSize = browserRes.size;
+              finalBase64 = browserRes.base64;
+              finalPreview = browserRes.size <= 12 * 1024 * 1024 ? browserRes.dataUrl : undefined;
+            }
+          }
+        }
+
         current.push({
-          name: file.name || `${isImg ? "image" : "file"}-${Date.now()}.${fallbackExt}`,
-          mimeType: isImg && !lowerMime.startsWith("image/") ? inferredImgMime || "image/png" : mime,
-          size: file.size,
+          name: finalName,
+          mimeType: finalMime,
+          size: finalSize,
           isBinary: true,
-          dataBase64: base64,
-          previewDataUrl: isImg && file.size <= 12 * 1024 * 1024 ? dataUrl : undefined,
+          dataBase64: finalBase64,
+          previewDataUrl: finalPreview,
         });
       } catch {
         onError(t("读取文件「{0}」失败", file.name));
@@ -19098,6 +19333,39 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
     store[key] = current;
     rerenderPreservingScroll();
+  };
+
+  activeComposerPasteHandler = null;
+
+  const tryPasteNativeClipboardImage = async (
+    store: Record<string, DirectDraftAttachment[]>,
+    key: string,
+    onError: (msg: string) => void
+  ): Promise<boolean> => {
+    if (isMobilePlatform(state.platform)) return false;
+    const current = [...(store[key] ?? [])];
+    if (current.length >= 6) {
+      onError(t("单次最多附加 6 个文件"));
+      rerenderPreservingScroll();
+      return false;
+    }
+    try {
+      const img = await invoke<PickedLocalAttachment | null>("read_clipboard_image");
+      if (!img || !img.dataBase64) return false;
+      current.push({
+        name: img.name,
+        mimeType: img.mimeType,
+        size: img.size,
+        isBinary: true,
+        dataBase64: img.dataBase64,
+        previewDataUrl: img.previewDataUrl,
+      });
+      store[key] = current;
+      rerenderPreservingScroll();
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const appendGroupFiles = async (files: FileList | File[] | null) => {
@@ -19665,22 +19933,27 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     groupInputEl.addEventListener("blur", () => {
       window.setTimeout(hideMentionMenu, 120);
     });
-    groupInputEl.addEventListener("dragover", (ev) => {
-      ev.preventDefault();
-    });
-    groupInputEl.addEventListener("drop", (ev) => {
-      if (ev.dataTransfer?.files?.length) {
-        ev.preventDefault();
-        void appendGroupFiles(ev.dataTransfer.files);
-      }
-    });
-    groupInputEl.addEventListener("paste", (ev) => {
+    const handleGroupPaste = (ev: ClipboardEvent) => {
       const pasted = extractClipboardFiles(ev.clipboardData);
       if (pasted.length > 0) {
         ev.preventDefault();
         void appendGroupFiles(pasted);
+        return;
       }
+      const plainText = ev.clipboardData?.getData("text/plain") ?? "";
+      if (!plainText && state.activeGroupId && !isMobilePlatform(state.platform)) {
+        const gid = state.activeGroupId;
+        void tryPasteNativeClipboardImage(groupAttachedFiles, gid, (msg) => {
+          if (snapshot) snapshot.notice = msg;
+        });
+      }
+    };
+    const groupStageEl = groupInputEl.closest<HTMLElement>(".group-chat-stage");
+    bindComposerDropZone(groupStageEl, (files) => {
+      void appendGroupFiles(files);
     });
+    groupInputEl.addEventListener("paste", handleGroupPaste);
+    activeComposerPasteHandler = handleGroupPaste;
     groupInputEl.addEventListener("keydown", (ev) => {
       if (mentionMenuEl && !mentionMenuEl.hidden && filteredMentions.length > 0) {
         if (ev.key === "ArrowDown") {
@@ -21116,6 +21389,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector<HTMLTextAreaElement>("#sync-file-import-json")?.addEventListener("input", (ev) => {
     if (modal.kind !== "sync") return;
     modal.fileImportJsonDraft = (ev.currentTarget as HTMLTextAreaElement).value;
+    modal.fileImportFileName = undefined;
     modal.error = undefined;
   });
 
@@ -22728,22 +23002,28 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       cueDirectDrafts[activeDraftKey] = cueDirectInput.value;
       autoResizeComposerTextarea(cueDirectInput);
     });
-    cueDirectInput?.addEventListener("dragover", (e) => {
-      e.preventDefault();
-    });
-    cueDirectInput?.addEventListener("drop", (e) => {
-      if (e.dataTransfer?.files?.length) {
-        e.preventDefault();
-        void appendDirectFiles(e.dataTransfer.files);
-      }
-    });
-    cueDirectInput?.addEventListener("paste", (e) => {
+    const handleDirectPaste = (e: ClipboardEvent) => {
       const pasted = extractClipboardFiles(e.clipboardData);
       if (pasted.length > 0) {
         e.preventDefault();
         void appendDirectFiles(pasted);
+        return;
       }
+      const plainText = e.clipboardData?.getData("text/plain") ?? "";
+      if (!plainText && !isMobilePlatform(state.platform)) {
+        void tryPasteNativeClipboardImage(directAttachedFiles, activeDraftKey, (msg) => {
+          cueStageError = msg;
+        });
+      }
+    };
+    const directStageEl = cueDirectInput?.closest<HTMLElement>(".cue-direct-stage") ?? null;
+    bindComposerDropZone(directStageEl, (files) => {
+      void appendDirectFiles(files);
     });
+    cueDirectInput?.addEventListener("paste", handleDirectPaste);
+    if (cueDirectInput) {
+      activeComposerPasteHandler = handleDirectPaste;
+    }
     const cueSlashCtrl = bindSlashTemplateMenu(
       cueDirectInput,
       document.querySelector<HTMLElement>("#direct-slash-menu"),
@@ -27256,6 +27536,29 @@ async function bootstrap(): Promise<void> {
   };
   document.addEventListener("compositionend", finishComposition, true);
   document.addEventListener("focusout", finishComposition, true);
+  window.addEventListener("dragover", (ev) => {
+    if (hasTransferFiles(ev.dataTransfer)) {
+      ev.preventDefault();
+    }
+  });
+  window.addEventListener("drop", (ev) => {
+    if (hasTransferFiles(ev.dataTransfer)) {
+      ev.preventDefault();
+    }
+  });
+  document.addEventListener("paste", (ev) => {
+    if (!activeComposerPasteHandler || modal.kind !== "none" || hasActiveExtensionModal()) return;
+    const target = ev.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+    activeComposerPasteHandler(ev);
+  });
 
   await Promise.allSettled([
     withBootTimeout(
@@ -27896,21 +28199,28 @@ async function bootstrap(): Promise<void> {
   }
   let lastDesktopDrawerEligible = canShowDesktopDrawer();
   let lastDesktopSplitEligible = isDesktopSplitSocialActive();
+  let lastDesktopSplitListVisible = computeDesktopSplitLayout().effectiveListVisible;
   let lastDockCapacity = Math.floor((computeDockNavAvailableHeight() + 6) / 48);
   const handleDesktopLayoutChange = () => {
     if (!snapshot || isMobilePlatform(snapshot.platform)) return;
     const nextEligible = canShowDesktopDrawer();
     const nextSplitEligible = isDesktopSplitSocialActive();
+    const nextSplitListVisible = computeDesktopSplitLayout().effectiveListVisible;
     const wasSplitEligible = lastDesktopSplitEligible;
     const nextDockCapacity = Math.floor((computeDockNavAvailableHeight() + 6) / 48);
     if (
       nextEligible !== lastDesktopDrawerEligible ||
       nextSplitEligible !== lastDesktopSplitEligible ||
+      nextSplitListVisible !== lastDesktopSplitListVisible ||
       nextDockCapacity !== lastDockCapacity
     ) {
       lastDesktopDrawerEligible = nextEligible;
       lastDesktopSplitEligible = nextSplitEligible;
+      lastDesktopSplitListVisible = nextSplitListVisible;
       lastDockCapacity = nextDockCapacity;
+      if (nextSplitEligible !== wasSplitEligible) {
+        syncDesktopOverlayActive();
+      }
       rerenderPreservingScroll();
       if (nextSplitEligible && !wasSplitEligible) {
         findSplitExtensionTab()?.onSplitActivate?.(buildDesktopExtensionContext(snapshot));

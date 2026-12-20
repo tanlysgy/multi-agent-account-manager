@@ -6,5 +6,7 @@
   <true/>
   <key>UIFileSharingEnabled</key>
   <true/>
+  <key>NSPhotoLibraryAddUsageDescription</key>
+  <string>保存图片和媒体文件到您的系统相册</string>
 </dict>
 </plist>

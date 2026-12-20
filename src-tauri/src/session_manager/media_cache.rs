@@ -1090,31 +1090,10 @@ impl SessionManager {
     filename: &str,
     mime_type: &str,
   ) -> Result<String, String> {
-    #[cfg(target_os = "android")]
-    {
-      platform::mobile::save_download(app, &source, filename, mime_type).await
-    }
-    #[cfg(target_os = "ios")]
-    {
-      let _ = mime_type;
-      let directory = app
-        .path()
-        .document_dir()
-        .map_err(|err| err.to_string())?
-        .join("Downloads");
-      let filename = filename.to_string();
-      let destination = tauri::async_runtime::spawn_blocking(move || {
-        Self::copy_download_file(&source, &directory, &filename)
-      })
-      .await
-      .map_err(|err| err.to_string())?
-      .map_err(|err| format!("保存文件失败: {err}"))?;
-      let name = destination.file_name().unwrap_or_default().to_string_lossy();
-      Ok(format!("叠号/Downloads/{name}"))
-    }
+    platform::mobile::save_download(app, &source, filename, mime_type).await
   }
 
-  #[cfg(any(desktop, target_os = "ios"))]
+  #[cfg(desktop)]
   pub(super) fn copy_download_file(source: &Path, directory: &Path, filename: &str) -> std::io::Result<PathBuf> {
     let mut input = std::fs::File::open(source)?;
     Self::write_download_file(directory, filename, |output| {
@@ -1122,7 +1101,7 @@ impl SessionManager {
     })
   }
 
-  #[cfg(any(desktop, target_os = "ios"))]
+  #[cfg(desktop)]
   pub(super) fn write_download_file(
     directory: &Path,
     filename: &str,

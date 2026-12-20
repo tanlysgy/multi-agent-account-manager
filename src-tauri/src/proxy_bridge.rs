@@ -10,6 +10,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const POOL_FAILOVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PROXY_CONNECT_READ_TIMEOUT: Duration = Duration::from_secs(18);
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const POOL_FAIL_THRESHOLD: u8 = 2;
 const POOL_COOLDOWN: Duration = Duration::from_secs(60);
@@ -187,10 +189,20 @@ impl PoolRouteState {
   }
 
   fn mark_failure(&mut self, idx: usize) {
-    if idx < self.proxies.len() {
+    let len = self.proxies.len();
+    if idx < len {
       self.fail_counts[idx] = self.fail_counts[idx].saturating_add(1);
       if self.fail_counts[idx] >= POOL_FAIL_THRESHOLD {
         self.cooldown_until[idx] = Some(Instant::now() + POOL_COOLDOWN);
+      }
+      if len > 1 && !self.manual_pinned && !self.dynamic_rotating && self.pinned_index == idx {
+        for offset in 1..len {
+          let next = (idx + offset) % len;
+          if self.cooldown_until[next].is_none() {
+            self.pinned_index = next;
+            break;
+          }
+        }
       }
     }
   }
@@ -507,7 +519,7 @@ pub async fn connect_proxied_tcp(
     .write_all(connect_req.as_bytes())
     .await
     .map_err(|e| format!("发送代理 CONNECT 失败: {e}"))?;
-  let (resp_buf, resp_end) = tokio::time::timeout(CONNECT_TIMEOUT, read_http_head(&mut stream))
+  let (resp_buf, resp_end) = tokio::time::timeout(PROXY_CONNECT_READ_TIMEOUT, read_http_head(&mut stream))
     .await
     .map_err(|_| "读取代理 CONNECT 响应超时".to_string())??;
   let status_line = std::str::from_utf8(&resp_buf[..resp_end])
@@ -1256,19 +1268,31 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
     return Err("代理池内所有节点均不可用，已拦截直连".to_string());
   }
 
-  for idx in candidates {
+  let capped_candidates: Vec<usize> = candidates.into_iter().take(4).collect();
+  let total_candidates = capped_candidates.len();
+  for (pos, idx) in capped_candidates.into_iter().enumerate() {
     let Some(upstream) = proxies_snapshot.get(idx) else {
       continue;
     };
-    match connect_upstream_for_request(upstream, head_str, method, target, version).await {
-      Ok((remote, send_200, extra_downstream)) => {
+    let attempt_timeout = if pos + 1 < total_candidates {
+      POOL_FAILOVER_CONNECT_TIMEOUT
+    } else {
+      CONNECT_TIMEOUT
+    };
+    let res = tokio::time::timeout(
+      attempt_timeout,
+      connect_upstream_for_request(upstream, head_str, method, target, version),
+    )
+    .await;
+    match res {
+      Ok(Ok((remote, send_200, extra_downstream))) => {
         {
           let mut guard = state.write().await;
           guard.mark_success(idx);
         }
         return finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes).await;
       }
-      Err(_) => {
+      Ok(Err(_)) | Err(_) => {
         let mut guard = state.write().await;
         guard.mark_failure(idx);
       }

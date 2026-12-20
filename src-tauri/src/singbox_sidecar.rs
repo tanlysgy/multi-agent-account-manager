@@ -517,7 +517,32 @@ fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
         .and_then(|w| w.get("headers"))
         .and_then(|h| h.get("Host").or_else(|| h.get("host")))
         .and_then(val_as_str);
-      build_transport_object(Some("ws"), path, host, None)
+      let mut tr = build_transport_object(Some("ws"), path, host, None);
+      if let Some(Value::Object(ref mut map)) = tr {
+        if let Some(headers) = ws_opts.and_then(|w| w.get("headers")).and_then(|h| h.as_object()) {
+          let mut hdr_map = serde_json::Map::new();
+          for (k, v) in headers {
+            if let Some(vs) = val_as_str(v) {
+              hdr_map.insert(k.clone(), json!(vs));
+            }
+          }
+          if !hdr_map.is_empty() {
+            map.insert("headers".to_string(), Value::Object(hdr_map));
+          }
+        }
+        if let Some(max_ed) = ws_opts.and_then(|w| w.get("max-early-data")).and_then(|v| v.as_u64()) {
+          if max_ed > 0 {
+            map.insert("max_early_data".to_string(), json!(max_ed));
+          }
+        }
+        if let Some(ed_hdr) = ws_opts
+          .and_then(|w| w.get("early-data-header-name"))
+          .and_then(val_as_str)
+        {
+          map.insert("early_data_header_name".to_string(), json!(ed_hdr));
+        }
+      }
+      tr
     }
     Some("grpc") => {
       let sn = grpc_opts
@@ -682,6 +707,42 @@ fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
       let obfs_p = obj.get("obfs-password").and_then(val_as_str);
       if let Some(obfs_obj) = build_hy2_obfs(obfs_t.as_deref(), obfs_p.as_deref()) {
         out.insert("obfs".to_string(), obfs_obj);
+      }
+      let parse_mbps = |v: &Value| -> Option<u64> {
+        if let Some(n) = v.as_u64() {
+          return (n > 0).then_some(n);
+        }
+        val_as_str(v).and_then(|s| {
+          let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+          digits.parse::<u64>().ok().filter(|n| *n > 0)
+        })
+      };
+      if let Some(up) = obj.get("up").and_then(parse_mbps) {
+        out.insert("up_mbps".to_string(), json!(up));
+      }
+      if let Some(down) = obj.get("down").and_then(parse_mbps) {
+        out.insert("down_mbps".to_string(), json!(down));
+      }
+      if let Some(ports_raw) = obj.get("ports").and_then(val_as_str) {
+        let server_ports: Vec<String> = ports_raw
+          .split([',', '/'])
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .filter_map(|part| {
+            if let Some((a, b)) = part.split_once('-').or_else(|| part.split_once(':')) {
+              let start = a.trim().parse::<u16>().ok().filter(|p| *p > 0)?;
+              let end = b.trim().parse::<u16>().ok().filter(|p| *p >= start)?;
+              Some(format!("{start}:{end}"))
+            } else {
+              let single = part.parse::<u16>().ok().filter(|p| *p > 0)?;
+              Some(format!("{single}:{single}"))
+            }
+          })
+          .collect();
+        if !server_ports.is_empty() {
+          out.remove("server_port");
+          out.insert("server_ports".to_string(), json!(server_ports));
+        }
       }
       if let Some(tls) = build_tls_object(true, Some(sni), skip_cert, alpn, None, None, None) {
         out.insert("tls".to_string(), tls);
@@ -1120,11 +1181,38 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
   }
 }
 
+fn is_subscription_info_placeholder_node(node: &SubscriptionNode) -> bool {
+  let server_low = node.server.trim().to_ascii_lowercase();
+  if matches!(server_low.as_str(), "127.0.0.1" | "0.0.0.0" | "localhost" | "::1") {
+    return true;
+  }
+  let name = node.name.trim();
+  const INFO_PATTERNS: [&str; 12] = [
+    "剩余流量",
+    "套餐到期",
+    "距离下次重置",
+    "过期时间",
+    "官网地址",
+    "最新官网",
+    "更新订阅",
+    "永久域名",
+    "流量重置",
+    "联系客服",
+    "已用流量",
+    "expire:",
+  ];
+  let name_low = name.to_ascii_lowercase();
+  INFO_PATTERNS.iter().any(|p| name.contains(p) || name_low.contains(p))
+}
+
 fn push_unique_node(
   nodes: &mut Vec<SubscriptionNode>,
   seen_ids: &mut HashSet<String>,
   n: SubscriptionNode,
 ) {
+  if is_subscription_info_placeholder_node(&n) {
+    return;
+  }
   if seen_ids.insert(n.id.clone()) {
     nodes.push(n);
   }
@@ -1679,7 +1767,7 @@ fn build_dns_block_with_mode(
     return json!({
       "servers": [
         {
-          "type": "https",
+          "type": "udp",
           "tag": "direct_dns",
           "server": "223.5.5.5",
           "detour": detour
@@ -3099,7 +3187,7 @@ mod desktop_runtime {
     const PROBE_URLS: [&str; 3] = [
       "http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",
       "http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204",
-      "https%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204",
+      "http%3A%2F%2Fconnectivitycheck.gstatic.com%2Fgenerate_204",
     ];
 
     let rt_dir = runtime_dir(app)?;
@@ -3259,14 +3347,37 @@ mod desktop_runtime {
     } else {
       None
     };
-    let results =
+    let mut results =
       run_singbox_test_batch(app, &bin, &active, bypass_iface.as_deref(), enable_ipv6).await?;
-    if bypass_iface.is_some() && results.iter().all(|(_, _, r)| r.is_err()) {
-      if let Ok(fallback_results) =
-        run_singbox_test_batch(app, &bin, &active, None, enable_ipv6).await
-      {
-        if fallback_results.iter().any(|(_, _, r)| r.is_ok()) {
-          return Ok(fallback_results);
+    if bypass_iface.is_some() {
+      let failed_ids: HashSet<String> = results
+        .iter()
+        .filter(|(_, _, r)| r.is_err())
+        .map(|(id, _, _)| id.clone())
+        .collect();
+      if !failed_ids.is_empty() {
+        let retry_nodes: Vec<&SubscriptionNode> = active
+          .iter()
+          .copied()
+          .filter(|n| failed_ids.contains(&n.id))
+          .collect();
+        if let Ok(fallback_results) =
+          run_singbox_test_batch(app, &bin, &retry_nodes, None, enable_ipv6).await
+        {
+          let fallback_ok: HashMap<String, (String, (u64, String))> = fallback_results
+            .into_iter()
+            .filter_map(|(id, label, r)| r.ok().map(|ok_val| (id, (label, ok_val))))
+            .collect();
+          if !fallback_ok.is_empty() {
+            for (id, label, res) in &mut results {
+              if res.is_err() {
+                if let Some((fb_label, ok_val)) = fallback_ok.get(id) {
+                  *label = fb_label.clone();
+                  *res = Ok(ok_val.clone());
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -3584,7 +3695,7 @@ default            192.168.1.1        UGScIg                en0
 
     let mobile_direct_v4 = build_dns_block_with_mode("direct", false, true, false);
     assert_eq!(mobile_direct_v4["final"], json!("direct_dns"));
-    assert_eq!(mobile_direct_v4["servers"][0]["type"], json!("https"));
+    assert_eq!(mobile_direct_v4["servers"][0]["type"], json!("udp"));
     assert_eq!(mobile_direct_v4["servers"][0]["server"], json!("223.5.5.5"));
     assert_eq!(mobile_direct_v4["servers"][0]["detour"], json!("direct"));
 

@@ -55,6 +55,9 @@ use updater::{InstallUpdateOutcome, InstallUpdateRequest, UpdateCheckResult};
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(desktop)]
+static MANAGER_UI_MOUNTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(desktop)]
 struct TrayItems {
   toggle: tauri::menu::MenuItem<tauri::Wry>,
   quit: tauri::menu::MenuItem<tauri::Wry>,
@@ -62,6 +65,8 @@ struct TrayItems {
 
 #[tauri::command]
 async fn get_manager_state(mgr: State<'_, Arc<SessionManager>>) -> Result<ManagerSnapshot, String> {
+  #[cfg(desktop)]
+  MANAGER_UI_MOUNTED.store(true, Ordering::SeqCst);
   if let Some(error) = mgr.storage_error().await {
     return Err(error);
   }
@@ -837,6 +842,282 @@ fn infer_picked_mime(path: &std::path::Path) -> &'static str {
   }
 }
 
+#[cfg(desktop)]
+fn is_heic_mime_or_name(mime: &str, name: &str) -> bool {
+  let m = mime.trim().to_ascii_lowercase();
+  if m == "image/heic" || m == "image/heif" || m == "image/heic-sequence" || m == "image/heif-sequence" {
+    return true;
+  }
+  let lower = name.trim().to_ascii_lowercase();
+  lower.ends_with(".heic") || lower.ends_with(".heif")
+}
+
+#[cfg(desktop)]
+fn run_cmd_with_timeout(cmd: &mut std::process::Command, timeout: std::time::Duration) -> bool {
+  let Ok(mut child) = cmd
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .spawn()
+  else {
+    return false;
+  };
+  let deadline = std::time::Instant::now() + timeout;
+  loop {
+    match child.try_wait() {
+      Ok(Some(status)) => return status.success(),
+      Ok(None) => {
+        if std::time::Instant::now() >= deadline {
+          let _ = child.kill();
+          let _ = child.wait();
+          return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+      }
+      Err(_) => {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+      }
+    }
+  }
+}
+
+#[cfg(desktop)]
+fn convert_heic_bytes_to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+  let tmp_dir = std::env::temp_dir();
+  let token = uuid::Uuid::new_v4().simple().to_string();
+  let in_path = tmp_dir.join(format!("maam-heic-{token}.heic"));
+  let out_path = tmp_dir.join(format!("maam-heic-{token}.jpg"));
+  if std::fs::write(&in_path, bytes).is_err() {
+    return None;
+  }
+
+  let cmd_timeout = std::time::Duration::from_secs(15);
+  #[allow(unused_assignments)]
+  let mut converted = false;
+  #[cfg(target_os = "macos")]
+  {
+    let mut cmd = std::process::Command::new("/usr/bin/sips");
+    cmd
+      .args(["-s", "format", "jpeg", "-s", "formatOptions", "90"])
+      .arg(&in_path)
+      .arg("--out")
+      .arg(&out_path);
+    converted = run_cmd_with_timeout(&mut cmd, cmd_timeout);
+  }
+  #[cfg(windows)]
+  {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd
+      .args(["-y", "-i"])
+      .arg(&in_path)
+      .args(["-frames:v", "1", "-q:v", "2"])
+      .arg(&out_path)
+      .creation_flags(CREATE_NO_WINDOW);
+    converted = run_cmd_with_timeout(&mut cmd, cmd_timeout);
+    if !converted {
+      let ps = r#"
+$ErrorActionPreference='Stop'
+$src = $env:MAAM_HEIC_SRC
+$dst = $env:MAAM_HEIC_DST
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' })[0]
+function Await($op,$t){ $m=$asTaskGeneric.MakeGenericMethod($t); $task=$m.Invoke($null,@($op)); $task.Wait(); $task.Result }
+function AwaitAction($op){ $task=$asTaskAction.Invoke($null,@($op)); $task.Wait() }
+[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapEncoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime] | Out-Null
+$inFile = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($src)) ([Windows.Storage.StorageFile])
+$inStream = Await ($inFile.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($inStream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bmp = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$outDir = Split-Path -Parent $dst
+$outName = Split-Path -Leaf $dst
+$folder = Await ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync($outDir)) ([Windows.Storage.StorageFolder])
+$outFile = Await ($folder.CreateFileAsync($outName, [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile])
+$outStream = Await ($outFile.OpenAsync([Windows.Storage.FileAccessMode]::ReadWrite)) ([Windows.Storage.Streams.IRandomAccessStream])
+$encoder = Await ([Windows.Graphics.Imaging.BitmapEncoder]::CreateAsync([Windows.Graphics.Imaging.BitmapEncoder]::JpegEncoderId, $outStream)) ([Windows.Graphics.Imaging.BitmapEncoder])
+$encoder.SetSoftwareBitmap($bmp)
+AwaitAction ($encoder.FlushAsync())
+$inStream.Dispose(); $outStream.Dispose()
+"#;
+      let mut ps_cmd = std::process::Command::new("powershell");
+      ps_cmd
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .env("MAAM_HEIC_SRC", &in_path)
+        .env("MAAM_HEIC_DST", &out_path)
+        .creation_flags(CREATE_NO_WINDOW);
+      converted = run_cmd_with_timeout(&mut ps_cmd, cmd_timeout);
+    }
+  }
+  #[cfg(all(not(target_os = "macos"), not(windows)))]
+  {
+    let mut cmd = std::process::Command::new("heif-convert");
+    cmd.arg(&in_path).arg(&out_path);
+    converted = run_cmd_with_timeout(&mut cmd, cmd_timeout);
+    if !converted {
+      let mut ff_cmd = std::process::Command::new("ffmpeg");
+      ff_cmd
+        .args(["-y", "-i"])
+        .arg(&in_path)
+        .args(["-frames:v", "1", "-q:v", "2"])
+        .arg(&out_path);
+      converted = run_cmd_with_timeout(&mut ff_cmd, cmd_timeout);
+    }
+  }
+
+  let out_bytes = if converted {
+    std::fs::read(&out_path).ok().filter(|b| !b.is_empty())
+  } else {
+    None
+  };
+  let _ = std::fs::remove_file(&in_path);
+  let _ = std::fs::remove_file(&out_path);
+  out_bytes
+}
+
+#[cfg(desktop)]
+fn replace_ext_with_jpg(name: &str) -> String {
+  match name.rfind('.') {
+    Some(idx) if idx > 0 => format!("{}.jpg", &name[..idx]),
+    _ => format!("{name}.jpg"),
+  }
+}
+
+#[cfg(desktop)]
+fn can_preview_image_mime(mime: &str) -> bool {
+  let m = mime.to_ascii_lowercase();
+  if m == "image/heic"
+    || m == "image/heif"
+    || m == "image/heic-sequence"
+    || m == "image/heif-sequence"
+  {
+    return cfg!(target_os = "macos");
+  }
+  m.starts_with("image/")
+}
+
+#[tauri::command]
+async fn read_clipboard_image(
+  webview: tauri::Webview,
+) -> Result<Option<PickedLocalAttachment>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取剪贴板图片".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    use base64::Engine as _;
+    let res = tokio::task::spawn_blocking(|| -> Result<Option<PickedLocalAttachment>, String> {
+      let mut cb = match arboard::Clipboard::new() {
+        Ok(c) => c,
+        Err(_) => return Ok(None),
+      };
+      let img = match cb.get_image() {
+        Ok(i) => i,
+        Err(_) => return Ok(None),
+      };
+      if img.width == 0 || img.height == 0 || img.bytes.is_empty() {
+        return Ok(None);
+      }
+      let rgba = image::RgbaImage::from_raw(
+        img.width as u32,
+        img.height as u32,
+        img.bytes.into_owned(),
+      )
+      .ok_or_else(|| "剪贴板图片像素数据无效".to_string())?;
+      let mut png_bytes = Vec::new();
+      let mut cursor = std::io::Cursor::new(&mut png_bytes);
+      image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .map_err(|e| format!("编码剪贴板图片失败: {e}"))?;
+      if png_bytes.is_empty() || png_bytes.len() > 50 * 1024 * 1024 {
+        return Ok(None);
+      }
+      let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+      let name = format!("screenshot-{ts}.png");
+      let size = png_bytes.len() as u64;
+      let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+      let preview_data_url = if png_bytes.len() <= 12 * 1024 * 1024 {
+        Some(format!("data:image/png;base64,{b64}"))
+      } else {
+        None
+      };
+      Ok(Some(PickedLocalAttachment {
+        name,
+        mime_type: "image/png".to_string(),
+        size,
+        is_binary: true,
+        text_content: None,
+        data_base64: Some(b64),
+        preview_data_url,
+        local_path: None,
+      }))
+    })
+    .await
+    .map_err(|e| format!("读取剪贴板图片失败: {e}"))??;
+    Ok(res)
+  }
+  #[cfg(not(desktop))]
+  {
+    Ok(None)
+  }
+}
+
+#[tauri::command]
+async fn convert_heic_to_jpeg(
+  webview: tauri::Webview,
+  name: String,
+  data_base64: String,
+) -> Result<Option<PickedLocalAttachment>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以转换图片".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    use base64::Engine as _;
+    let raw = base64::engine::general_purpose::STANDARD
+      .decode(data_base64.trim())
+      .map_err(|e| format!("解码 HEIC 数据失败: {e}"))?;
+    if raw.is_empty() || raw.len() > 50 * 1024 * 1024 {
+      return Ok(None);
+    }
+    let converted = tokio::task::spawn_blocking(move || convert_heic_bytes_to_jpeg(&raw))
+      .await
+      .map_err(|e| format!("转换 HEIC 失败: {e}"))?;
+    let Some(jpg_bytes) = converted else {
+      return Ok(None);
+    };
+    let size = jpg_bytes.len() as u64;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg_bytes);
+    let preview_data_url = if jpg_bytes.len() <= 12 * 1024 * 1024 {
+      Some(format!("data:image/jpeg;base64,{b64}"))
+    } else {
+      None
+    };
+    Ok(Some(PickedLocalAttachment {
+      name: replace_ext_with_jpg(&name),
+      mime_type: "image/jpeg".to_string(),
+      size,
+      is_binary: true,
+      text_content: None,
+      data_base64: Some(b64),
+      preview_data_url,
+      local_path: None,
+    }))
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (name, data_base64);
+    Ok(None)
+  }
+}
+
 #[tauri::command]
 async fn pick_local_attachment_files(
   app: AppHandle,
@@ -867,77 +1148,97 @@ async fn pick_local_attachment_files(
       return Ok(Vec::new());
     };
     const INLINE_UPLOAD_LIMIT: u64 = 50 * 1024 * 1024;
-    let mut out = Vec::new();
-    for fp in file_paths.into_iter().take(cap) {
-      let Ok(path) = fp.into_path() else {
-        continue;
-      };
-      let Ok(meta) = std::fs::metadata(&path) else {
-        continue;
-      };
-      if !meta.is_file() {
-        continue;
-      }
-      let size = meta.len();
-      let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "file.bin".to_string());
-      let abs_str = path.to_string_lossy().to_string();
-      let mime = infer_picked_mime(&path).to_string();
-      let is_img = mime.starts_with("image/");
-      let is_media = is_img || mime.starts_with("video/") || mime.starts_with("audio/");
+    let paths: Vec<std::path::PathBuf> = file_paths
+      .into_iter()
+      .take(cap)
+      .filter_map(|fp| fp.into_path().ok())
+      .collect();
+    let out = tokio::task::spawn_blocking(move || {
+      let mut out = Vec::new();
+      for path in paths {
+        let Ok(meta) = std::fs::metadata(&path) else {
+          continue;
+        };
+        if !meta.is_file() {
+          continue;
+        }
+        let size = meta.len();
+        let name = path
+          .file_name()
+          .map(|s| s.to_string_lossy().to_string())
+          .filter(|s| !s.is_empty())
+          .unwrap_or_else(|| "file.bin".to_string());
+        let abs_str = path.to_string_lossy().to_string();
+        let mime = infer_picked_mime(&path).to_string();
+        let is_img = mime.starts_with("image/");
+        let is_media = is_img || mime.starts_with("video/") || mime.starts_with("audio/");
 
-      if size > INLINE_UPLOAD_LIMIT {
-        out.push(PickedLocalAttachment {
-          name,
-          mime_type: mime,
-          size,
-          is_binary: true,
-          text_content: None,
-          data_base64: None,
-          preview_data_url: None,
-          local_path: Some(abs_str),
-        });
-        continue;
-      }
-
-      let Ok(bytes) = std::fs::read(&path) else {
-        continue;
-      };
-      if !is_media && bytes.len() <= 60 * 1024 && !bytes.contains(&0) {
-        if let Ok(text) = std::str::from_utf8(&bytes) {
+        if size > INLINE_UPLOAD_LIMIT {
           out.push(PickedLocalAttachment {
             name,
             mime_type: mime,
             size,
-            is_binary: false,
-            text_content: Some(text.to_string()),
+            is_binary: true,
+            text_content: None,
             data_base64: None,
             preview_data_url: None,
             local_path: Some(abs_str),
           });
           continue;
         }
+
+        let Ok(mut bytes) = std::fs::read(&path) else {
+          continue;
+        };
+        let mut name = name;
+        let mut mime = mime;
+        let mut size = size;
+        let mut local_path = Some(abs_str);
+        if is_heic_mime_or_name(&mime, &name) {
+          if let Some(jpg) = convert_heic_bytes_to_jpeg(&bytes) {
+            name = replace_ext_with_jpg(&name);
+            mime = "image/jpeg".to_string();
+            size = jpg.len() as u64;
+            bytes = jpg;
+            local_path = None;
+          }
+        }
+        if !is_media && bytes.len() <= 60 * 1024 && !bytes.contains(&0) {
+          if let Ok(text) = std::str::from_utf8(&bytes) {
+            out.push(PickedLocalAttachment {
+              name,
+              mime_type: mime,
+              size,
+              is_binary: false,
+              text_content: Some(text.to_string()),
+              data_base64: None,
+              preview_data_url: None,
+              local_path,
+            });
+            continue;
+          }
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let preview_data_url = if can_preview_image_mime(&mime) && bytes.len() <= 12 * 1024 * 1024 {
+          Some(format!("data:{mime};base64,{b64}"))
+        } else {
+          None
+        };
+        out.push(PickedLocalAttachment {
+          name,
+          mime_type: mime,
+          size,
+          is_binary: true,
+          text_content: None,
+          data_base64: Some(b64),
+          preview_data_url,
+          local_path,
+        });
       }
-      let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-      let preview_data_url = if is_img && bytes.len() <= 12 * 1024 * 1024 {
-        Some(format!("data:{mime};base64,{b64}"))
-      } else {
-        None
-      };
-      out.push(PickedLocalAttachment {
-        name,
-        mime_type: mime,
-        size,
-        is_binary: true,
-        text_content: None,
-        data_base64: Some(b64),
-        preview_data_url,
-        local_path: Some(abs_str),
-      });
-    }
+      out
+    })
+    .await
+    .map_err(|e| format!("读取附件失败: {e}"))?;
     Ok(out)
   }
   #[cfg(not(desktop))]
@@ -2622,11 +2923,20 @@ async fn retry_group_message(
   group_id: String,
   msg_id: String,
   resume_commander: Option<bool>,
+  force_retry: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以重试群聊消息".to_string());
   }
-  mgr.retry_group_message(&app, group_id, msg_id, resume_commander.unwrap_or(false)).await
+  mgr
+    .retry_group_message(
+      &app,
+      group_id,
+      msg_id,
+      resume_commander.unwrap_or(false),
+      force_retry.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -3176,6 +3486,15 @@ pub fn run() {
     return;
   }
 
+  let _tokio_runtime = tokio::runtime::Builder::new_multi_thread()
+    .enable_all()
+    .thread_stack_size(8 * 1024 * 1024)
+    .build()
+    .ok()
+    .inspect(|rt| {
+      tauri::async_runtime::set(rt.handle().clone());
+    });
+
   let builder = tauri::Builder::default();
 
   #[cfg(desktop)]
@@ -3332,17 +3651,74 @@ pub fn run() {
           39.0 * initial_zoom,
         );
 
-        let manager_builder =
-          tauri::webview::WebviewBuilder::new("manager", tauri::WebviewUrl::App("index.html".into()))
-            .disable_drag_drop_handler()
-            .on_navigation(|url| {
-              url.scheme() == "tauri"
-                || url.domain() == Some("tauri.localhost")
-                || (cfg!(dev) && url.host_str() == Some("localhost"))
-            });
+        #[cfg(windows)]
+        let win_wv_base_dir = app
+          .path()
+          .app_local_data_dir()
+          .or_else(|_| app.path().app_data_dir())?;
+        #[cfg(windows)]
+        let win_use_sw = platform::windows_manager_should_use_sw_render(&win_wv_base_dir);
+        #[cfg(windows)]
+        let win_sw_flag_path = platform::windows_manager_sw_flag_path(&win_wv_base_dir);
 
+        let build_manager_wv = |#[allow(unused_variables)] sw_mode: bool| {
+          let builder =
+            tauri::webview::WebviewBuilder::new("manager", tauri::WebviewUrl::App("index.html".into()))
+              .disable_drag_drop_handler()
+              .on_navigation(|url| {
+                url.as_str() == "about:blank"
+                  || url.scheme() == "tauri"
+                  || url.domain() == Some("tauri.localhost")
+                  || (cfg!(dev) && url.host_str() == Some("localhost"))
+              });
+          #[cfg(windows)]
+          let builder = {
+            let args = platform::windows_manager_webview_args(sw_mode);
+            if sw_mode {
+              let wv_dir = win_wv_base_dir.join("manager-webview2-safe");
+              let _ = std::fs::create_dir_all(&wv_dir);
+              builder.data_directory(wv_dir).additional_browser_args(&args)
+            } else {
+              builder.additional_browser_args(&args)
+            }
+          };
+          builder
+        };
+
+        #[cfg(windows)]
+        let init_child_size: tauri::Size = main_window
+          .inner_size()
+          .ok()
+          .filter(|s| s.width > 0 && s.height > 0)
+          .map(Into::into)
+          .unwrap_or_else(|| tauri::LogicalSize::new(1240.0, 800.0).into());
+
+        #[cfg(windows)]
+        let (win_in_sw, _manager_wv) = match main_window.add_child(
+          build_manager_wv(win_use_sw),
+          tauri::PhysicalPosition::new(0, 0),
+          init_child_size,
+        ) {
+          Ok(wv) => (win_use_sw, wv),
+          Err(_) if !win_use_sw => {
+            if let Some(parent) = win_sw_flag_path.parent() {
+              let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&win_sw_flag_path, b"1");
+            (
+              true,
+              main_window.add_child(
+                build_manager_wv(true),
+                tauri::PhysicalPosition::new(0, 0),
+                init_child_size,
+              )?,
+            )
+          }
+          Err(err) => return Err(err.into()),
+        };
+        #[cfg(not(windows))]
         let _manager_wv = main_window.add_child(
-          manager_builder,
+          build_manager_wv(false),
           tauri::LogicalPosition::new(0.0, 0.0),
           tauri::LogicalSize::new(1240.0, 800.0),
         )?;
@@ -3359,7 +3735,68 @@ pub fn run() {
           eprintln!("[window] manager-attached tauri_visible={} gtk={gtk_state}", main_window.is_visible().unwrap_or(false));
         }
         #[cfg(windows)]
-        platform::lock_windows_manager_webview_zoom(&_manager_wv, initial_zoom);
+        {
+          platform::lock_windows_manager_webview_zoom(&_manager_wv, initial_zoom);
+          platform::attach_windows_manager_recovery(&_manager_wv, win_sw_flag_path.clone());
+          let app_wd = app.handle().clone();
+          let mgr_wd = Arc::clone(&session_mgr);
+          let wv_base_wd = win_wv_base_dir.clone();
+          let sw_flag_wd = win_sw_flag_path.clone();
+          tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            if MANAGER_UI_MOUNTED.load(Ordering::SeqCst) {
+              return;
+            }
+            mgr_wd.recompute_desktop_bounds(&app_wd).await;
+            if let Some(wv) = app_wd.get_webview("manager") {
+              platform::force_show_and_reload_windows_webview(&wv);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            if MANAGER_UI_MOUNTED.load(Ordering::SeqCst) || win_in_sw {
+              return;
+            }
+            if let Some(parent) = sw_flag_wd.parent() {
+              let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&sw_flag_wd, b"1");
+            if let Some(old_wv) = app_wd.get_webview("manager") {
+              let _ = old_wv.close();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let Some(win) = app_wd.get_window("main") else {
+              return;
+            };
+            let size: tauri::Size = win
+              .inner_size()
+              .ok()
+              .filter(|s| s.width > 0 && s.height > 0)
+              .map(Into::into)
+              .unwrap_or_else(|| tauri::LogicalSize::new(1240.0, 800.0).into());
+            let safe_dir = wv_base_wd.join("manager-webview2-safe");
+            let _ = std::fs::create_dir_all(&safe_dir);
+            let safe_args = platform::windows_manager_webview_args(true);
+            let safe_builder =
+              tauri::webview::WebviewBuilder::new("manager", tauri::WebviewUrl::App("index.html".into()))
+                .disable_drag_drop_handler()
+                .data_directory(safe_dir)
+                .additional_browser_args(&safe_args)
+                .on_navigation(|url| {
+                  url.as_str() == "about:blank"
+                    || url.scheme() == "tauri"
+                    || url.domain() == Some("tauri.localhost")
+                    || (cfg!(dev) && url.host_str() == Some("localhost"))
+                });
+            if let Ok(new_wv) = win.add_child(
+              safe_builder,
+              tauri::PhysicalPosition::new(0, 0),
+              size,
+            ) {
+              platform::lock_windows_manager_webview_zoom(&new_wv, mgr_wd.ui_zoom_factor());
+              platform::attach_windows_manager_recovery(&new_wv, sw_flag_wd);
+              mgr_wd.recompute_desktop_bounds(&app_wd).await;
+            }
+          });
+        }
         #[cfg(not(windows))]
         let _ = _manager_wv.set_zoom(initial_zoom);
 
@@ -3618,6 +4055,8 @@ pub fn run() {
       delete_mcp_server,
       test_mcp_server,
       pick_local_attachment_files,
+      read_clipboard_image,
+      convert_heic_to_jpeg,
       update_group_workflow,
       stop_group_relay,
       reset_group_thread_binding,
