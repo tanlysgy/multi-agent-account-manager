@@ -24,6 +24,18 @@ pub struct SponsorItem {
   #[serde(default)]
   pub logo_url: String,
   #[serde(default)]
+  pub banner_url: String,
+  #[serde(default)]
+  pub poster_url: String,
+  #[serde(default)]
+  pub sidebar_image_url: String,
+  #[serde(default)]
+  pub mobile_banner_url: String,
+  #[serde(default)]
+  pub desktop_banner_url: String,
+  #[serde(default = "default_banner_tone")]
+  pub banner_tone: String,
+  #[serde(default)]
   pub category: String,
   #[serde(default)]
   pub tagline: String,
@@ -52,6 +64,8 @@ pub struct SponsorItem {
   pub link_url: String,
   #[serde(default)]
   pub weight: i64,
+  #[serde(default)]
+  pub duration_sec: u32,
   #[serde(default = "default_true")]
   pub enabled: bool,
   #[serde(default = "default_public_visibility")]
@@ -70,6 +84,10 @@ fn default_badge_tone() -> String {
   "accent".to_string()
 }
 
+fn default_banner_tone() -> String {
+  "default".to_string()
+}
+
 fn default_platforms() -> Vec<String> {
   vec!["all".to_string()]
 }
@@ -86,6 +104,18 @@ fn default_public_visibility() -> String {
   "public".to_string()
 }
 
+fn default_sidebar_layout() -> String {
+  "carousel".to_string()
+}
+
+fn default_carousel_interval_sec() -> u32 {
+  6
+}
+
+fn default_carousel_order() -> String {
+  "weight".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SponsorsPayload {
@@ -94,6 +124,14 @@ pub struct SponsorsPayload {
   pub visibility: String,
   #[serde(default)]
   pub preview_mode: bool,
+  #[serde(default)]
+  pub banner_dismissible: bool,
+  #[serde(default = "default_sidebar_layout")]
+  pub sidebar_layout: String,
+  #[serde(default = "default_carousel_interval_sec")]
+  pub carousel_interval_sec: u32,
+  #[serde(default = "default_carousel_order")]
+  pub carousel_order: String,
   pub entry_text: String,
   pub entry_badge: String,
   pub title: String,
@@ -109,6 +147,10 @@ impl SponsorsPayload {
       enabled: false,
       visibility: "off".to_string(),
       preview_mode: false,
+      banner_dismissible: false,
+      sidebar_layout: default_sidebar_layout(),
+      carousel_interval_sec: default_carousel_interval_sec(),
+      carousel_order: default_carousel_order(),
       entry_text: "赞助商".to_string(),
       entry_badge: String::new(),
       title: "赞助商".to_string(),
@@ -394,7 +436,7 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
   res.as_ref().map_err(Clone::clone)
 }
 
-async fn inline_sponsor_logo_if_remote(raw_url: &str) -> String {
+async fn inline_sponsor_image_if_remote(raw_url: &str, max_bytes: usize) -> String {
   let clean = raw_url.trim();
   if clean.is_empty() {
     return String::new();
@@ -410,7 +452,7 @@ async fn inline_sponsor_logo_if_remote(raw_url: &str) -> String {
   };
   let Ok(resp) = client
     .get(clean)
-    .timeout(Duration::from_secs(4))
+    .timeout(Duration::from_secs(5))
     .send()
     .await
   else {
@@ -439,7 +481,7 @@ async fn inline_sponsor_logo_if_remote(raw_url: &str) -> String {
   let Ok(bytes) = resp.bytes().await else {
     return String::new();
   };
-  if bytes.is_empty() || bytes.len() > 512 * 1024 {
+  if bytes.is_empty() || bytes.len() > max_bytes {
     return String::new();
   }
   format!("data:{safe_mime};base64,{}", STANDARD.encode(&bytes))
@@ -589,22 +631,54 @@ fn sanitize_sponsors(val: &Value, version: i64, updated_at_ms: i64) -> SponsorsP
             && sponsor_matches_client(it)
         })
         .map(|mut it| {
-          if !it.logo_url.is_empty()
-            && !is_safe_data_image_url(&it.logo_url)
-            && !is_safe_http_url(&it.logo_url)
-          {
-            it.logo_url.clear();
+          for u in [
+            &mut it.logo_url,
+            &mut it.banner_url,
+            &mut it.poster_url,
+            &mut it.sidebar_image_url,
+            &mut it.mobile_banner_url,
+            &mut it.desktop_banner_url,
+          ] {
+            if !u.is_empty() && !is_safe_data_image_url(u) && !is_safe_http_url(u) {
+              u.clear();
+            }
           }
+          if it.poster_url.is_empty() && !it.banner_url.is_empty() {
+            it.poster_url = it.banner_url.clone();
+          }
+          let tone = it.banner_tone.trim().to_ascii_lowercase();
+          it.banner_tone = match tone.as_str() {
+            "blue" | "emerald" | "amber" | "default" => tone,
+            _ => "default".to_string(),
+          };
           if it.placements.is_empty() {
             it.placements = default_placements();
           }
+          it.duration_sec = it.duration_sec.min(120);
           it
         })
         .collect()
     })
     .unwrap_or_default();
 
-  items.sort_by(|a, b| b.featured.cmp(&a.featured).then_with(|| b.weight.cmp(&a.weight)));
+  let carousel_order = match val
+    .get("carouselOrder")
+    .and_then(|v| v.as_str())
+    .map(|s| s.trim().to_ascii_lowercase())
+    .as_deref()
+  {
+    Some("manual") => "manual".to_string(),
+    _ => "weight".to_string(),
+  };
+  let carousel_interval_sec = val
+    .get("carouselIntervalSec")
+    .and_then(|v| v.as_u64())
+    .map(|v| v.clamp(2, 120) as u32)
+    .unwrap_or(6);
+
+  if carousel_order != "manual" {
+    items.sort_by(|a, b| b.featured.cmp(&a.featured).then_with(|| b.weight.cmp(&a.weight)));
+  }
 
   let visibility = val
     .get("visibility")
@@ -617,11 +691,28 @@ fn sanitize_sponsors(val: &Value, version: i64, updated_at_ms: i64) -> SponsorsP
     .get("previewMode")
     .and_then(|v| v.as_bool())
     .unwrap_or(false);
+  let banner_dismissible = val
+    .get("bannerDismissible")
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false);
+  let sidebar_layout = match val
+    .get("sidebarLayout")
+    .and_then(|v| v.as_str())
+    .map(|s| s.trim().to_ascii_lowercase())
+    .as_deref()
+  {
+    Some("dual") => "dual".to_string(),
+    _ => "carousel".to_string(),
+  };
 
   SponsorsPayload {
     enabled: !items.is_empty(),
     visibility,
     preview_mode,
+    banner_dismissible,
+    sidebar_layout,
+    carousel_interval_sec,
+    carousel_order,
     entry_text,
     entry_badge,
     title,
@@ -732,9 +823,29 @@ pub async fn fetch_sponsors(
   };
 
   let mut payload = sanitize_sponsors(&sponsors_val, version, updated_at_ms);
+  let mut inlined_cache: std::collections::HashMap<String, String> =
+    std::collections::HashMap::new();
   for item in &mut payload.items {
-    if !item.logo_url.is_empty() && !is_safe_data_image_url(&item.logo_url) {
-      item.logo_url = inline_sponsor_logo_if_remote(&item.logo_url).await;
+    let slots: [(&mut String, usize); 6] = [
+      (&mut item.logo_url, 512 * 1024),
+      (&mut item.banner_url, 1024 * 1024),
+      (&mut item.poster_url, 1024 * 1024),
+      (&mut item.sidebar_image_url, 1024 * 1024),
+      (&mut item.mobile_banner_url, 1024 * 1024),
+      (&mut item.desktop_banner_url, 1024 * 1024),
+    ];
+    for (field, max_bytes) in slots {
+      if field.is_empty() || is_safe_data_image_url(field) {
+        continue;
+      }
+      if let Some(cached) = inlined_cache.get(field.as_str()) {
+        *field = cached.clone();
+      } else {
+        let orig = field.clone();
+        let res = inline_sponsor_image_if_remote(&orig, max_bytes).await;
+        inlined_cache.insert(orig, res.clone());
+        *field = res;
+      }
     }
   }
   let mut guard = cache_lock.lock().await;

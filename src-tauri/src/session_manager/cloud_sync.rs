@@ -32,6 +32,26 @@ impl SessionManager {
         }
       }
     }
+    if spec.info.id.is_muse() {
+      const MUSE_META_SUBDOMAIN_URLS: &[&str] = &[
+        "https://www.muse.ai/",
+        "https://app.muse.ai/",
+        "https://auth.meta.com/",
+        "https://accountscenter.meta.com/",
+        "https://www.meta.com/",
+        "https://www.meta.ai/",
+        "https://www.facebook.com/",
+        "https://m.facebook.com/",
+        "https://www.instagram.com/",
+      ];
+      for raw in MUSE_META_SUBDOMAIN_URLS {
+        if let Ok(u) = Url::parse(raw) {
+          if seen.insert(u.as_str().to_string()) {
+            urls.push(u);
+          }
+        }
+      }
+    }
     urls
   }
 
@@ -649,12 +669,25 @@ impl SessionManager {
         if let Some(existing) = locked.store.accounts.iter_mut().find(|a| {
           a.provider_id == incoming.provider_id && a.uuid == incoming.uuid
         }) {
+          let incoming_key_str = format!("{}:{}", incoming.provider_id.as_str(), incoming.uuid);
+          let has_incoming_meta_cookie = incoming.provider_id.is_muse()
+            && payload.account_cookies.get(&incoming_key_str).is_some_and(|list| {
+              list.iter().any(|c| {
+                let d = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+                d == "meta.com"
+                  || d.ends_with(".meta.com")
+                  || d == "meta.ai"
+                  || d.ends_with(".meta.ai")
+              })
+            });
           let incoming_authenticated =
             incoming.auth_state == AuthState::Authenticated || incoming.provider_id.is_custom();
           let accept_cookie = if existing.auth_state == AuthState::Authenticated {
             incoming_authenticated
               && (incoming.auth_updated_at_ms > existing.auth_updated_at_ms
-                || (incoming.auth_updated_at_ms == 0 && existing.auth_updated_at_ms == 0))
+                || (incoming.auth_updated_at_ms == 0 && existing.auth_updated_at_ms == 0)
+                || (has_incoming_meta_cookie
+                  && incoming.auth_updated_at_ms == existing.auth_updated_at_ms))
           } else {
             incoming.auth_state != AuthState::LoggedOut
           };
@@ -664,7 +697,12 @@ impl SessionManager {
               incoming.auth_updated_at_ms,
             );
           }
-          if !incoming.alias.trim().is_empty() {
+          if !incoming.alias.trim().is_empty()
+            && (accept_cookie
+              || existing.auto_alias
+              || !incoming.auto_alias
+              || incoming.auth_updated_at_ms >= existing.auth_updated_at_ms)
+          {
             existing.alias = incoming.alias.clone();
             existing.auto_alias = incoming.auto_alias;
           }
@@ -710,7 +748,11 @@ impl SessionManager {
           if tz_valid.is_some() {
             existing.timezone = tz_valid;
           }
-          if existing.avatar_url.is_none() && incoming.avatar_url.is_some() {
+          if incoming.avatar_url.is_some()
+            && (existing.avatar_url.is_none()
+              || accept_cookie
+              || incoming.auth_updated_at_ms >= existing.auth_updated_at_ms)
+          {
             existing.avatar_url = incoming.avatar_url;
           }
           if incoming.lightweight_chat
@@ -1424,7 +1466,32 @@ impl SessionManager {
           .map(|u| u.to_string())
           .unwrap_or_default()
       };
-      let clear_hosts = spec.cookie_hosts();
+      let mut clear_hosts = spec.cookie_hosts();
+      if key.provider_id.is_muse() {
+        let has_meta_cookie = specs.iter().any(|c| {
+          let d = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+          d == "meta.com"
+            || d.ends_with(".meta.com")
+            || d == "meta.ai"
+            || d.ends_with(".meta.ai")
+        });
+        if !has_meta_cookie {
+          const PROTECTED_META_HOSTS: &[&str] = &[
+            "meta.com",
+            "meta.ai",
+            "facebook.com",
+            "fb.com",
+            "instagram.com",
+            "oculus.com",
+          ];
+          clear_hosts.retain(|h| {
+            let norm = h.trim().trim_start_matches('.').to_ascii_lowercase();
+            !PROTECTED_META_HOSTS
+              .iter()
+              .any(|p| norm == *p || norm.ends_with(&format!(".{p}")))
+          });
+        }
+      }
       match self
         .write_imported_cookies_to_store(app, &key, &url, &proxy_raw, &profile_dir, &specs, &clear_hosts)
         .await
@@ -1558,7 +1625,7 @@ impl SessionManager {
         .await;
       self
         .local_mcp
-        .sync_with_config(Arc::clone(self), app.clone(), local_mcp_cfg)
+        .sync_with_config(app.clone(), Arc::clone(self), local_mcp_cfg)
         .await;
       self
         .im_channels
@@ -1794,7 +1861,7 @@ impl SessionManager {
     Ok(crate::sync_bundle::LanSyncShareInfo {
       mode: "relay".to_string(),
       relay_url: Some(base_url),
-      address: format!("{host} / {}", &prepared.channel_id[..8]),
+      address: format!("{host} / {}", prepared.channel_id.chars().take(8).collect::<String>()),
       passphrase: "每次随机 256-bit 密钥（仅含于二维码）".to_string(),
       sync_uri: prepared.sync_uri,
       qr_svg: prepared.qr_svg,

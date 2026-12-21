@@ -876,6 +876,12 @@ export interface SponsorItem {
   id: string;
   name: string;
   logoUrl: string;
+  bannerUrl?: string;
+  posterUrl?: string;
+  sidebarImageUrl?: string;
+  mobileBannerUrl?: string;
+  desktopBannerUrl?: string;
+  bannerTone?: "default" | "blue" | "emerald" | "amber" | string;
   category: string;
   tagline: string;
   perks: string[];
@@ -891,6 +897,7 @@ export interface SponsorItem {
   ctaText: string;
   linkUrl: string;
   weight: number;
+  durationSec?: number;
   enabled: boolean;
   visibility?: "admin_only" | "public" | string;
   startAtMs: number;
@@ -901,6 +908,10 @@ export interface SponsorsPayload {
   enabled: boolean;
   visibility?: "off" | "admin_only" | "public" | string;
   previewMode?: boolean;
+  bannerDismissible?: boolean;
+  sidebarLayout?: "carousel" | "dual" | string;
+  carouselIntervalSec?: number;
+  carouselOrder?: "weight" | "manual" | string;
   entryText: string;
   entryBadge: string;
   title: string;

@@ -189,6 +189,20 @@ pub async fn set_ui_language(app: &AppHandle, english: bool) -> Result<(), Strin
 }
 
 #[cfg(mobile)]
+pub async fn set_ui_theme(app: &AppHandle, dark: bool) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>(
+      "setUiTheme",
+      serde_json::json!({ "dark": dark }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
+#[cfg(mobile)]
 pub async fn check_capabilities(app: &AppHandle) -> Result<MobileCapabilitiesResponse, String> {
   let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
   bridge

@@ -1365,17 +1365,27 @@ impl SessionManager {
     } else {
       Vec::new()
     };
-    let provider_id =
-      ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
-    let pid_str = provider_id.as_str().to_string();
+    let trimmed_provider = raw_provider.trim();
+    let (pid_str, target_url): (String, Option<String>) =
+      if trimmed_provider.is_empty() || trimmed_provider.eq_ignore_ascii_case("generic") {
+        ("muse".to_string(), None)
+      } else {
+        let provider_id =
+          ProviderId::parse(trimmed_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+        let entry_url = resolve_provider(&provider_id)
+          .map(|spec| spec.info.entry_url)
+          .filter(|u| !u.trim().is_empty());
+        (provider_id.as_str().to_string(), entry_url)
+      };
     let sem = Arc::new(tokio::sync::Semaphore::new(12));
     let mut tasks = Vec::with_capacity(proxies.len());
     for proxy in proxies {
       let resolved = platform::resolve_proxy_url_template(&proxy, &pid_str, "probe000", Some("probe"));
       let permit_sem = Arc::clone(&sem);
+      let target_owned = target_url.clone();
       tasks.push(tokio::spawn(async move {
         let _permit = permit_sem.acquire_owned().await;
-        match platform::test_proxy_node_latency(&resolved).await {
+        match platform::test_proxy_node_for_target(&resolved, target_owned.as_deref()).await {
           Ok(res) => ProxyPoolNodeTestResult {
             node_id: None,
             proxy,
@@ -1406,6 +1416,7 @@ impl SessionManager {
         &sub_nodes,
         bypass_tun,
         effective_ipv6,
+        target_url.as_deref(),
       )
       .await?;
       for (node_id, label, outcome) in sub_res {

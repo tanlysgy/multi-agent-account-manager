@@ -180,43 +180,71 @@ private struct SaveDownloadResult: Encodable {
 }
 
 enum IosMediaSaver {
-  static func isPhotoLibraryImage(mimeType: String, pathExtension: String) -> Bool {
+  enum MediaKind {
+    case image
+    case video
+  }
+
+  static func photoLibraryMediaKind(mimeType: String, pathExtension: String) -> MediaKind? {
     let cleanMime = mimeType.split(separator: ";", maxSplits: 1).first
       .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
     if cleanMime.hasPrefix("image/") {
-      return cleanMime != "image/svg+xml" && cleanMime != "image/x-icon" && cleanMime != "image/vnd.microsoft.icon"
+      if cleanMime != "image/svg+xml" && cleanMime != "image/x-icon" && cleanMime != "image/vnd.microsoft.icon" {
+        return .image
+      }
+      return nil
+    }
+    if cleanMime.hasPrefix("video/") {
+      return .video
     }
     let ext = pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    return ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp"].contains(ext)
+    if ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp"].contains(ext) {
+      return .image
+    }
+    if ["mp4", "mov", "m4v", "3gp", "webm"].contains(ext) {
+      return .video
+    }
+    return nil
   }
 
-  static func saveImageFileToPhotoLibrary(fileUrl: URL, completion: @escaping (Bool) -> Void) {
+  static func saveMediaFileToPhotoLibrary(fileUrl: URL, kind: MediaKind, completion: @escaping (Bool) -> Void) {
     let hasAddUsage = (Bundle.main.object(forInfoDictionaryKey: "NSPhotoLibraryAddUsageDescription") as? String)?
       .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     let hasFullUsage = (Bundle.main.object(forInfoDictionaryKey: "NSPhotoLibraryUsageDescription") as? String)?
       .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
 
     let performSave: () -> Void = {
-      PHPhotoLibrary.shared().performChanges({
-        PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: fileUrl)
-      }) { success, _ in
-        if success {
-          DispatchQueue.main.async {
-            completion(true)
-          }
-          return
-        }
-        guard let image = UIImage(contentsOfFile: fileUrl.path) else {
-          DispatchQueue.main.async {
-            completion(false)
-          }
-          return
-        }
+      switch kind {
+      case .image:
         PHPhotoLibrary.shared().performChanges({
-          PHAssetChangeRequest.creationRequestForAsset(from: image)
-        }) { fallbackSuccess, _ in
+          PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: fileUrl)
+        }) { success, _ in
+          if success {
+            DispatchQueue.main.async {
+              completion(true)
+            }
+            return
+          }
+          guard let image = UIImage(contentsOfFile: fileUrl.path) else {
+            DispatchQueue.main.async {
+              completion(false)
+            }
+            return
+          }
+          PHPhotoLibrary.shared().performChanges({
+            PHAssetChangeRequest.creationRequestForAsset(from: image)
+          }) { fallbackSuccess, _ in
+            DispatchQueue.main.async {
+              completion(fallbackSuccess)
+            }
+          }
+        }
+      case .video:
+        PHPhotoLibrary.shared().performChanges({
+          PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileUrl)
+        }) { success, _ in
           DispatchQueue.main.async {
-            completion(fallbackSuccess)
+            completion(success)
           }
         }
       }
@@ -514,6 +542,10 @@ public class AccountSessionPlugin: Plugin {
     } catch {
       invoke.reject(error.localizedDescription)
     }
+  }
+
+  @objc public func setUiTheme(_ invoke: Invoke) {
+    invoke.resolve([:])
   }
 
   @objc public func subscribeEvents(_ invoke: Invoke) {
@@ -1434,12 +1466,11 @@ public class AccountSessionPlugin: Plugin {
             }
           }
           let finalName = destination.lastPathComponent
-          let isImage = IosMediaSaver.isPhotoLibraryImage(
+          if let mediaKind = IosMediaSaver.photoLibraryMediaKind(
             mimeType: args.mimeType,
             pathExtension: destination.pathExtension
-          )
-          if isImage {
-            IosMediaSaver.saveImageFileToPhotoLibrary(fileUrl: destination) { savedToPhotos in
+          ) {
+            IosMediaSaver.saveMediaFileToPhotoLibrary(fileUrl: destination, kind: mediaKind) { savedToPhotos in
               if savedToPhotos {
                 invoke.resolve(SaveDownloadResult(
                   location: AccountSessionLanguage.text("相册 & 文件/叠号/Downloads/\(finalName)", "Photos & Files/叠号/Downloads/\(finalName)")

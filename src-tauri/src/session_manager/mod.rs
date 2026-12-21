@@ -50,7 +50,7 @@ const AUTO_ROUTE_STICKY_MAX_USED_PCT: u8 = 85;
 const AUTO_ROUTE_COOLDOWN_MS: u64 = 120_000;
 const LEFT_PANE_WIDTH: f64 = 340.0;
 #[cfg_attr(not(desktop), allow(dead_code))]
-const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 52.0;
+const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 130.0;
 #[cfg(desktop)]
 const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
 #[cfg(desktop)]
@@ -2980,7 +2980,7 @@ impl SessionManager {
         if local_mcp_cfg.enabled {
           self
             .local_mcp
-            .sync_with_config(Arc::clone(self), app.clone(), local_mcp_cfg)
+            .sync_with_config(app.clone(), Arc::clone(self), local_mcp_cfg)
             .await;
         }
       }

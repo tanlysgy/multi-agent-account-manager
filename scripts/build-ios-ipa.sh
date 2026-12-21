@@ -72,6 +72,18 @@ if "        CFBundleDisplayName:" not in text:
         "        CFBundleDisplayName: 叠号\n        LSRequiresIPhoneOS: true\n",
         1,
     )
+if "        CFBundleDevelopmentRegion:" not in text:
+    text = text.replace(
+        "        LSRequiresIPhoneOS: true\n",
+        "        CFBundleDevelopmentRegion: zh_CN\n        LSRequiresIPhoneOS: true\n",
+        1,
+    )
+if "        CFBundleLocalizations:" not in text:
+    text = text.replace(
+        "        LSRequiresIPhoneOS: true\n",
+        "        CFBundleLocalizations:\n          - zh_CN\n          - en\n        LSRequiresIPhoneOS: true\n",
+        1,
+    )
 for key in ("LSSupportsOpeningDocumentsInPlace", "UIFileSharingEnabled"):
     if f"        {key}:" not in text:
         anchor = "        LSRequiresIPhoneOS: true\n"

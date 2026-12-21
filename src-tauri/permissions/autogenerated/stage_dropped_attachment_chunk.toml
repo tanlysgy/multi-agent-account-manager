@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-stage-dropped-attachment-chunk"
+description = "Enables the stage_dropped_attachment_chunk command without any pre-configured scope."
+commands.allow = ["stage_dropped_attachment_chunk"]
+
+[[permission]]
+identifier = "deny-stage-dropped-attachment-chunk"
+description = "Denies the stage_dropped_attachment_chunk command without any pre-configured scope."
+commands.deny = ["stage_dropped_attachment_chunk"]

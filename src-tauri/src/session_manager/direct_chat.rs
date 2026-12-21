@@ -1406,6 +1406,7 @@ impl SessionManager {
       && !provider_id.is_muse()
       && !provider_id.is_xiaodou()
       && !provider_id.is_dot()
+      && !provider_id.is_gemini()
       && !provider_id.is_external()
     {
       return Err("该服务暂不支持原生协议单聊".to_string());
@@ -1654,6 +1655,25 @@ impl SessionManager {
       } else {
         None
       };
+      let recent_user_texts: Vec<&str> = locked.store.cue_direct_chats[pos]
+        .messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == "user")
+        .take(2)
+        .map(|m| m.content.as_str())
+        .collect();
+      if Self::should_inject_studio_workflow_prompt(&content, &recent_user_texts) {
+        let wf_prefix = Self::build_studio_workflow_prompt();
+        let base_user = ctx_prompt.take().unwrap_or_else(|| {
+          if content.is_empty() && !atts.is_empty() {
+            "请查看并处理我上传的附件。".to_string()
+          } else {
+            content.clone()
+          }
+        });
+        ctx_prompt = Some(format!("{wf_prefix}\n\n{base_user}"));
+      }
       if locked.store.settings.ai_note_access_enabled {
         let note_prefix = note_agent::build_note_index_prompt(&locked.store.notes);
         let base_user = ctx_prompt.take().unwrap_or_else(|| {
@@ -1692,6 +1712,15 @@ impl SessionManager {
       }
       let sync_user_msg = Self::sanitize_sync_message_for_event(&user_msg);
       let msgs = &mut locked.store.cue_direct_chats[pos].messages;
+      for prev in msgs.iter_mut() {
+        if prev.role == "assistant"
+          && prev.status == GroupReplyStatus::Streaming
+          && !prev.content.trim().is_empty()
+        {
+          prev.status = GroupReplyStatus::Done;
+          prev.stage_label = None;
+        }
+      }
       msgs.push(user_msg);
       msgs.push(assistant_msg);
       if let Err(error) = locked.persist_metadata() {
@@ -3310,6 +3339,7 @@ impl SessionManager {
       && !provider_id.is_muse()
       && !provider_id.is_xiaodou()
       && !provider_id.is_dot()
+      && !provider_id.is_gemini()
       && !provider_id.is_external()
     {
       return Err("该服务暂不支持原生协议单聊".to_string());
@@ -3473,6 +3503,24 @@ impl SessionManager {
       } else {
         None
       };
+      let retry_recent_user_texts: Vec<&str> = locked.store.cue_direct_chats[pos].messages[..msg_idx]
+        .iter()
+        .rev()
+        .filter(|m| m.role == "user")
+        .take(2)
+        .map(|m| m.content.as_str())
+        .collect();
+      if Self::should_inject_studio_workflow_prompt(&prompt, &retry_recent_user_texts) {
+        let wf_prefix = Self::build_studio_workflow_prompt();
+        let base_user = ctx_prompt.take().unwrap_or_else(|| {
+          if prompt.is_empty() && !retry_atts.is_empty() {
+            "请查看并处理我上传的附件。".to_string()
+          } else {
+            prompt.clone()
+          }
+        });
+        ctx_prompt = Some(format!("{wf_prefix}\n\n{base_user}"));
+      }
       if locked.store.settings.ai_note_access_enabled {
         let note_prefix = note_agent::build_note_index_prompt(&locked.store.notes);
         let base_user = ctx_prompt.take().unwrap_or_else(|| {

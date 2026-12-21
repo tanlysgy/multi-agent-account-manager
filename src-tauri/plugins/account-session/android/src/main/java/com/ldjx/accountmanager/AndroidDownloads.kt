@@ -25,7 +25,14 @@ internal object AndroidDownloads {
         val publicDownloads: Boolean,
         val directory: File? = null,
         val inGallery: Boolean = false,
+        val gallerySubdir: String? = null,
     )
+
+    private enum class GalleryKind {
+        NONE,
+        IMAGE,
+        VIDEO,
+    }
 
     private fun normalizeMimeType(filename: String, mimeType: String): String {
         val clean = mimeType.substringBefore(';').trim().lowercase()
@@ -39,16 +46,29 @@ internal object AndroidDownloads {
             "heic" -> "image/heic"
             "heif" -> "image/heif"
             "bmp" -> "image/bmp"
+            "mp4", "m4v" -> "video/mp4"
+            "mov" -> "video/quicktime"
+            "webm" -> "video/webm"
+            "mkv" -> "video/x-matroska"
+            "3gp" -> "video/3gpp"
+            "avi" -> "video/x-msvideo"
             else -> clean.ifEmpty { "application/octet-stream" }
         }
     }
 
-    private fun isGalleryImageMime(mimeType: String): Boolean {
+    private fun galleryKindForMime(mimeType: String): GalleryKind {
         val clean = mimeType.substringBefore(';').trim().lowercase()
-        return clean.startsWith("image/") &&
+        if (clean.startsWith("image/") &&
             clean != "image/svg+xml" &&
             clean != "image/x-icon" &&
             clean != "image/vnd.microsoft.icon"
+        ) {
+            return GalleryKind.IMAGE
+        }
+        if (clean.startsWith("video/")) {
+            return GalleryKind.VIDEO
+        }
+        return GalleryKind.NONE
     }
 
     fun save(context: Context, filename: String, mimeType: String, writer: (OutputStream) -> Unit): Saved {
@@ -57,28 +77,34 @@ internal object AndroidDownloads {
             AccountSessionLanguage.text("无效的文件名", "Invalid filename")
         }
         val effectiveMime = normalizeMimeType(filename, mimeType)
-        val saveToGallery = isGalleryImageMime(effectiveMime)
+        val galleryKind = galleryKindForMime(effectiveMime)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
-            var usedGallery = false
-            val uri = if (saveToGallery) {
-                val imgValues = ContentValues().apply {
-                    put(MediaStore.Images.Media.DISPLAY_NAME, filename)
-                    put(MediaStore.Images.Media.MIME_TYPE, effectiveMime)
-                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Diehao/")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
+            var usedGalleryKind = GalleryKind.NONE
+            val uri = when (galleryKind) {
+                GalleryKind.IMAGE -> {
+                    val imgValues = ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, filename)
+                        put(MediaStore.Images.Media.MIME_TYPE, effectiveMime)
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Diehao/")
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                    runCatching {
+                        resolver.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), imgValues)
+                    }.getOrNull()?.also { usedGalleryKind = GalleryKind.IMAGE }
                 }
-                val imgUri = runCatching {
-                    resolver.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), imgValues)
-                }.getOrNull()
-                if (imgUri != null) {
-                    usedGallery = true
-                    imgUri
-                } else {
-                    null
+                GalleryKind.VIDEO -> {
+                    val videoValues = ContentValues().apply {
+                        put(MediaStore.Video.Media.DISPLAY_NAME, filename)
+                        put(MediaStore.Video.Media.MIME_TYPE, effectiveMime)
+                        put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/Diehao/")
+                        put(MediaStore.Video.Media.IS_PENDING, 1)
+                    }
+                    runCatching {
+                        resolver.insert(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), videoValues)
+                    }.getOrNull()?.also { usedGalleryKind = GalleryKind.VIDEO }
                 }
-            } else {
-                null
+                GalleryKind.NONE -> null
             } ?: run {
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, filename)
@@ -93,7 +119,11 @@ internal object AndroidDownloads {
             try {
                 resolver.openOutputStream(uri, "w")?.use(writer)
                     ?: error(AccountSessionLanguage.text("无法写入下载文件", "Unable to write download file"))
-                val pendingColumn = if (usedGallery) MediaStore.Images.Media.IS_PENDING else MediaStore.Downloads.IS_PENDING
+                val pendingColumn = when (usedGalleryKind) {
+                    GalleryKind.IMAGE -> MediaStore.Images.Media.IS_PENDING
+                    GalleryKind.VIDEO -> MediaStore.Video.Media.IS_PENDING
+                    GalleryKind.NONE -> MediaStore.Downloads.IS_PENDING
+                }
                 val published = resolver.update(uri, ContentValues().apply {
                     put(pendingColumn, 0)
                 }, null, null)
@@ -105,7 +135,19 @@ internal object AndroidDownloads {
                         if (cursor.moveToFirst()) cursor.getString(0) else null
                     }
                 }.getOrNull()?.takeIf { it.isNotBlank() } ?: filename
-                return Saved(actualName, effectiveMime, uri, publicDownloads = true, inGallery = usedGallery)
+                val subdir = when (usedGalleryKind) {
+                    GalleryKind.IMAGE -> "Pictures/Diehao"
+                    GalleryKind.VIDEO -> "Movies/Diehao"
+                    GalleryKind.NONE -> null
+                }
+                return Saved(
+                    actualName,
+                    effectiveMime,
+                    uri,
+                    publicDownloads = true,
+                    inGallery = usedGalleryKind != GalleryKind.NONE,
+                    gallerySubdir = subdir,
+                )
             } catch (error: Throwable) {
                 runCatching { resolver.delete(uri, null, null) }
                 throw error
@@ -114,9 +156,10 @@ internal object AndroidDownloads {
 
         val publicDownloads = ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
             PackageManager.PERMISSION_GRANTED && Environment.getExternalStorageState() == Environment.MEDIA_MOUNTED
-        val usedGallery = publicDownloads && saveToGallery
+        val usedGalleryKind = if (publicDownloads) galleryKind else GalleryKind.NONE
         val directory = when {
-            usedGallery -> File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Diehao")
+            usedGalleryKind == GalleryKind.IMAGE -> File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Diehao")
+            usedGalleryKind == GalleryKind.VIDEO -> File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "Diehao")
             publicDownloads -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             else -> context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: File(context.filesDir, "Download")
         }
@@ -144,6 +187,19 @@ internal object AndroidDownloads {
         val uri = runCatching {
             FileProvider.getUriForFile(context, "${context.packageName}.downloadprovider", file)
         }.getOrNull()
-        return Saved(file.name, effectiveMime, uri, publicDownloads, directory, inGallery = usedGallery)
+        val subdir = when (usedGalleryKind) {
+            GalleryKind.IMAGE -> "Pictures/Diehao"
+            GalleryKind.VIDEO -> "Movies/Diehao"
+            GalleryKind.NONE -> null
+        }
+        return Saved(
+            file.name,
+            effectiveMime,
+            uri,
+            publicDownloads,
+            directory,
+            inGallery = usedGalleryKind != GalleryKind.NONE,
+            gallerySubdir = subdir,
+        )
     }
 }

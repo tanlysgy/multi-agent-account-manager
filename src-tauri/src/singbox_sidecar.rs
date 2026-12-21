@@ -1355,9 +1355,7 @@ async fn send_subscription_get(
   user_agent: &str,
 ) -> Result<reqwest::Response, reqwest::Error> {
   let mut builder = if accept_invalid_certs {
-    reqwest::Client::builder()
-      .danger_accept_invalid_certs(true)
-      .http1_only()
+    crate::platform::new_reqwest_client_builder_insecure_http1()
       .no_gzip()
       .no_deflate()
   } else {
@@ -3485,11 +3483,123 @@ mod desktop_runtime {
     Ok(results)
   }
 
+  async fn run_singbox_target_test_batch(
+    app: &AppHandle,
+    bin: &PathBuf,
+    active: &[&SubscriptionNode],
+    bypass_iface: Option<&str>,
+    enable_ipv6: bool,
+    target_url: &str,
+  ) -> Result<Vec<(String, String, Result<(u64, String), String>)>, String> {
+    let rt_dir = runtime_dir(app)?;
+    let mut invalid_results: Vec<(String, String, Result<(u64, String), String>)> = Vec::new();
+    let valid_nodes: Vec<&SubscriptionNode> = if check_nodes_subset(
+      &rt_dir,
+      bin,
+      active,
+      bypass_iface,
+      enable_ipv6,
+    )
+    .is_ok()
+    {
+      active.to_vec()
+    } else {
+      let (valid_idx, invalid_idx) =
+        partition_valid_nodes_desktop(&rt_dir, bin, active, bypass_iface, enable_ipv6);
+      for (i, reason) in invalid_idx {
+        let node = active[i];
+        let label = format!("[{}] {}", node.protocol.to_ascii_uppercase(), node.name);
+        invalid_results.push((node.id.clone(), label, Err(format!("节点配置无效: {reason}"))));
+      }
+      valid_idx.into_iter().map(|i| active[i]).collect()
+    };
+
+    if valid_nodes.is_empty() {
+      return Ok(invalid_results);
+    }
+
+    let bypass_tag = if bypass_iface.is_some() {
+      "（已绕过 TUN）"
+    } else {
+      ""
+    };
+    let mut results = Vec::with_capacity(valid_nodes.len() + invalid_results.len());
+    results.extend(invalid_results);
+
+    for batch in valid_nodes.chunks(20) {
+      let ports = allocate_free_ports(batch.len())?;
+      let entries: Vec<(u16, &SubscriptionNode, bool)> = batch
+        .iter()
+        .copied()
+        .zip(ports.iter().copied())
+        .map(|(node, port)| (port, node, bypass_iface.is_some()))
+        .collect();
+      let cfg_json =
+        build_singbox_config_full(&entries, None, None, &[], bypass_iface, enable_ipv6);
+      let seq = CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
+      let cfg_path = rt_dir.join(format!("sing-box-target-test-{seq}.json"));
+      let cfg_bytes =
+        serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化目标站测速配置失败: {e}"))?;
+      std::fs::write(&cfg_path, cfg_bytes)
+        .map_err(|e| format!("写入目标站测速配置失败: {e}"))?;
+
+      let mut child = match spawn_singbox_process(bin, &cfg_path) {
+        Ok(c) => c,
+        Err(err) => {
+          let _ = std::fs::remove_file(&cfg_path);
+          return Err(err);
+        }
+      };
+      if let Err(err) = wait_ports_ready(&ports, &mut child).await {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&cfg_path);
+        return Err(err);
+      }
+      let _drainer = spawn_stderr_drainer(&mut child, false);
+
+      let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+      let mut tasks = Vec::with_capacity(batch.len());
+      for (node, port) in batch.iter().zip(ports.iter().copied()) {
+        let node_id = node.id.clone();
+        let label = format!("[{}] {}", node.protocol.to_ascii_uppercase(), node.name);
+        let url_owned = target_url.to_string();
+        let permit_sem = std::sync::Arc::clone(&sem);
+        let suffix = bypass_tag.to_string();
+        tasks.push(tokio::spawn(async move {
+          let _permit = permit_sem.acquire_owned().await;
+          let local_proxy = format!("http://127.0.0.1:{port}");
+          let outcome = crate::platform::test_proxy_node_for_target(&local_proxy, Some(&url_owned))
+            .await
+            .and_then(|res| {
+              if res.ok {
+                Ok((res.latency_ms, format!("{}{}", res.message, suffix)))
+              } else {
+                Err(res.message)
+              }
+            });
+          (node_id, label, outcome)
+        }));
+      }
+      for t in tasks {
+        if let Ok(item) = t.await {
+          results.push(item);
+        }
+      }
+      let _ = child.kill();
+      let _ = child.wait();
+      let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    Ok(results)
+  }
+
   pub async fn test_subscription_nodes_temp(
     app: &AppHandle,
     nodes: &[SubscriptionNode],
     bypass_tun: bool,
     enable_ipv6: bool,
+    target_url: Option<&str>,
   ) -> Result<Vec<(String, String, Result<(u64, String), String>)>, String> {
     let active: Vec<&SubscriptionNode> = nodes
       .iter()
@@ -3505,8 +3615,13 @@ mod desktop_runtime {
     } else {
       None
     };
-    let mut results =
-      run_singbox_test_batch(app, &bin, &active, bypass_iface.as_deref(), enable_ipv6).await?;
+    let clean_target = target_url.map(str::trim).filter(|s| !s.is_empty());
+    let mut results = if let Some(url) = clean_target {
+      run_singbox_target_test_batch(app, &bin, &active, bypass_iface.as_deref(), enable_ipv6, url)
+        .await?
+    } else {
+      run_singbox_test_batch(app, &bin, &active, bypass_iface.as_deref(), enable_ipv6).await?
+    };
     if bypass_iface.is_some() {
       let failed_ids: HashSet<String> = results
         .iter()
@@ -3519,9 +3634,12 @@ mod desktop_runtime {
           .copied()
           .filter(|n| failed_ids.contains(&n.id))
           .collect();
-        if let Ok(fallback_results) =
+        let fallback_res = if let Some(url) = clean_target {
+          run_singbox_target_test_batch(app, &bin, &retry_nodes, None, enable_ipv6, url).await
+        } else {
           run_singbox_test_batch(app, &bin, &retry_nodes, None, enable_ipv6).await
-        {
+        };
+        if let Ok(fallback_results) = fallback_res {
           let fallback_ok: HashMap<String, (String, (u64, String))> = fallback_results
             .into_iter()
             .filter_map(|(id, label, r)| r.ok().map(|ok_val| (id, (label, ok_val))))

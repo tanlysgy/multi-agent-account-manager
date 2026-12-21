@@ -534,7 +534,8 @@ impl SessionManager {
 
       if let Some((mime, bytes)) = Self::decode_data_url_bytes(&trimmed_url) {
         fetched_mime = Some(mime);
-        if bytes.len() <= 15 * 1024 * 1024 {
+        let max_data_bytes = if item.kind == "video" { 50 } else { 15 } * 1024 * 1024;
+        if bytes.len() <= max_data_bytes {
           bytes_opt = Some(bytes);
         }
       } else if let Some(mut response) = crate::protocol_client::fetch_media_response(
@@ -571,7 +572,14 @@ impl SessionManager {
             }
           }
         }
-        let max_bytes = if item.kind == "image" { 10 } else { 25 } * 1024 * 1024;
+        let max_bytes = if item.kind == "image" {
+          10
+        } else if item.kind == "video" {
+          80
+        } else {
+          25
+        } * 1024
+          * 1024;
         bytes_opt = crate::protocol_client::read_media_bytes(&mut response, max_bytes).await;
       }
 
@@ -581,7 +589,14 @@ impl SessionManager {
           fetched_mime.as_deref(),
           item.name.as_deref(),
         );
-        if item.kind == "file" || refined_kind != "file" {
+        let mime_is_non_media = fetched_mime
+          .as_deref()
+          .is_some_and(|m| {
+            let low = m.trim().to_ascii_lowercase();
+            low.starts_with("text/")
+              || (!low.starts_with("image/") && !low.starts_with("video/") && !low.starts_with("audio/") && low != "application/octet-stream")
+          });
+        if item.kind == "file" || refined_kind != "file" || mime_is_non_media {
           item.kind = refined_kind.to_string();
         }
         let ext = Self::safe_media_cache_ext(
@@ -1061,6 +1076,172 @@ impl SessionManager {
     }
   }
 
+  pub async fn save_media_url_to_downloads(
+    &self,
+    app: &AppHandle,
+    raw_url: String,
+    suggested_name: Option<String>,
+    mime_type: Option<String>,
+    provider_id: Option<String>,
+    account_uuid: Option<String>,
+  ) -> Result<String, String> {
+    let trimmed = raw_url.trim().to_string();
+    if trimmed.is_empty() {
+      return Err("媒体地址为空".to_string());
+    }
+    let mut fetched_mime = mime_type
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(ToString::to_string);
+    let mut desired_name = suggested_name
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(ToString::to_string);
+    let max_bytes: usize = 200 * 1024 * 1024;
+
+    let bytes = if let Some((mime, data)) = Self::decode_data_url_bytes(&trimmed) {
+      if data.len() > max_bytes {
+        return Err("媒体文件超过 200MB 上限".to_string());
+      }
+      fetched_mime = Some(mime);
+      data
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+      let mut resolved_pid = provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(ProviderId::parse);
+      let mut proxy_url: Option<Url> = None;
+      let mut base_key: Option<AccountKey> = None;
+      if let (Some(pid), Some(uid)) = (
+        resolved_pid.clone(),
+        account_uuid
+          .as_deref()
+          .map(str::trim)
+          .filter(|s| !s.is_empty()),
+      ) {
+        let locked = self.inner.lock().await;
+        if let Some(acc) = locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == pid && a.uuid == uid)
+          .cloned()
+        {
+          proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)
+            .ok()
+            .flatten();
+          base_key = Some(base_account_key(&AccountKey {
+            provider_id: pid,
+            uuid: uid.to_string(),
+          }));
+        }
+      }
+      let cookie_header = if let Some(ref key) = base_key {
+        let pid = &key.provider_id;
+        if pid.is_cue() {
+          self.read_cue_cookie_header_for_key(app, key).await.unwrap_or_default()
+        } else if pid.is_xiaodou() {
+          self.read_xiaodou_cookie_header_for_key(app, key).await.unwrap_or_default()
+        } else {
+          self.read_protocol_cookie_header_for_key(app, key).await.unwrap_or_default()
+        }
+      } else {
+        String::new()
+      };
+      let pid_for_fetch = resolved_pid.take().unwrap_or_else(ProviderId::muse);
+      let mut resp = crate::protocol_client::fetch_media_response_with_timeout(
+        proxy_url.as_ref(),
+        &pid_for_fetch,
+        cookie_header.as_str(),
+        &trimmed,
+        120,
+      )
+      .await
+      .ok_or_else(|| "下载媒体失败，请检查网络或登录后重试".to_string())?;
+      if let Some(content_type) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.split(';').next().unwrap_or(value).trim().to_string())
+        .filter(|value| !value.is_empty())
+      {
+        fetched_mime = Some(content_type);
+      }
+      if desired_name.is_none() {
+        if let Some(disposition) = resp
+          .headers()
+          .get(reqwest::header::CONTENT_DISPOSITION)
+          .and_then(|value| value.to_str().ok())
+        {
+          if let Some(index) = disposition.to_ascii_lowercase().find("filename=") {
+            let name = disposition[index + 9..]
+              .split(';')
+              .next()
+              .unwrap_or("")
+              .trim()
+              .trim_matches(['"', '\''])
+              .trim();
+            if !name.is_empty() {
+              desired_name = Some(name.to_string());
+            }
+          }
+        }
+      }
+      crate::protocol_client::read_media_bytes(&mut resp, max_bytes)
+        .await
+        .ok_or_else(|| "读取媒体数据失败或文件超过 200MB 上限".to_string())?
+    } else {
+      return Err("不支持的媒体链接协议".to_string());
+    };
+
+    let ext = Self::safe_media_cache_ext(
+      fetched_mime.as_deref(),
+      desired_name.as_deref(),
+      &trimmed,
+    );
+    let raw_filename = desired_name
+      .as_deref()
+      .unwrap_or("media");
+    let mut filename = Self::sanitize_download_filename(raw_filename);
+    if !filename.contains('.') {
+      filename.push('.');
+      filename.push_str(ext);
+    }
+
+    #[cfg(mobile)]
+    {
+      let effective_mime = fetched_mime
+        .as_deref()
+        .filter(|m| !m.is_empty() && *m != "application/octet-stream")
+        .unwrap_or_else(|| Self::mime_from_cache_filename(&filename));
+      Self::save_mobile_export(app, &filename, &bytes, effective_mime).await
+    }
+
+    #[cfg(desktop)]
+    {
+      let directory = self
+        .configured_download_directory()
+        .or_else(|| app.path().download_dir().ok().filter(|path| path.is_dir()))
+        .or_else(|| app.path().desktop_dir().ok())
+        .or_else(|| app.path().app_data_dir().ok())
+        .ok_or_else(|| "无法获取下载目录".to_string())?;
+      let dest = tauri::async_runtime::spawn_blocking(move || {
+        Self::write_download_file(&directory, &filename, |output| {
+          use std::io::Write;
+          output.write_all(&bytes)
+        })
+      })
+      .await
+      .map_err(|err| err.to_string())?
+      .map_err(|err| format!("保存文件失败: {err}"))?;
+      let _ = platform::reveal_path_in_file_manager(&dest);
+      Ok(dest.to_string_lossy().into_owned())
+    }
+  }
+
   #[cfg(mobile)]
   pub(super) async fn save_mobile_export(
     app: &AppHandle,
@@ -1206,9 +1387,9 @@ impl SessionManager {
     let mgr = Arc::clone(self);
     let app_h = app.clone();
     tauri::async_runtime::spawn(async move {
-      let hard_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+      let hard_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1800);
       let mut idle_deadline =
-        (tokio::time::Instant::now() + std::time::Duration::from_secs(180)).min(hard_deadline);
+        (tokio::time::Instant::now() + std::time::Duration::from_secs(600)).min(hard_deadline);
       let initial_id_set: HashSet<String> = meta.initial_remote_ids.iter().cloned().collect();
       let single_initial = meta.initial_remote_ids.len() == 1;
 
@@ -1255,7 +1436,7 @@ impl SessionManager {
         };
 
         if snap.in_progress {
-          idle_deadline = (tokio::time::Instant::now() + std::time::Duration::from_secs(180)).min(hard_deadline);
+          idle_deadline = (tokio::time::Instant::now() + std::time::Duration::from_secs(600)).min(hard_deadline);
         }
 
         let mut any_new_or_grown = false;
@@ -1268,22 +1449,31 @@ impl SessionManager {
         let processed = {
           let mut out = Vec::with_capacity(snap.messages.len());
           for m in snap.messages {
-            if seen_texts.get(&m.id).is_some_and(|prev| prev == &m.text) {
+            let media_urls = m
+              .media
+              .iter()
+              .map(|x| x.url.as_str())
+              .collect::<Vec<_>>()
+              .join(",");
+            let sig = format!("{}|m:{}", m.text, media_urls);
+            if seen_texts.get(&m.id).is_some_and(|prev| prev == &sig) {
               continue;
             }
-            let raw_text = m.text.clone();
-            let (clean_text, _) = mgr
+            let raw_media_empty = m.media.is_empty();
+            let (clean_text, cached_media) = mgr
               .process_reply_text_and_media(
                 m.text,
-                Vec::new(),
+                m.media,
                 &key.provider_id,
                 proxy_url.as_ref(),
                 &cookie_header,
               )
               .await;
-            seen_texts.insert(m.id.clone(), raw_text);
-            if !clean_text.trim().is_empty() {
-              out.push((m.id, clean_text, m.created_at_ms));
+            if raw_media_empty || !cached_media.is_empty() {
+              seen_texts.insert(m.id.clone(), sig);
+            }
+            if !clean_text.trim().is_empty() || !cached_media.is_empty() {
+              out.push((m.id, clean_text, cached_media, m.created_at_ms));
             }
           }
           out
@@ -1304,7 +1494,7 @@ impl SessionManager {
             } else {
               let mut mutated = false;
               let mut sync_meta: Option<String> = chat.thread_url.clone();
-              for (rid, clean_text, created_ms) in processed {
+              for (rid, clean_text, cached_media, created_ms) in processed {
                 let is_init = initial_id_set.contains(&rid);
                 if is_init && !single_initial {
                   continue;
@@ -1314,11 +1504,28 @@ impl SessionManager {
                   .iter_mut()
                   .find(|lm| lm.remote_id.as_deref() == Some(rid.as_str()))
                 {
-                  if clean_text.trim().chars().count() > existing.content.trim().chars().count() {
-                    existing.content = clean_text.clone();
+                  let text_grew =
+                    clean_text.trim().chars().count() > existing.content.trim().chars().count();
+                  let mut new_media_added = false;
+                  for item in cached_media {
+                    let dup = existing.media.iter().any(|em| {
+                      (!item.url.is_empty() && em.url == item.url)
+                        || (item.local_path.is_some() && em.local_path == item.local_path)
+                    });
+                    if !dup {
+                      existing.media.push(item);
+                      new_media_added = true;
+                    }
+                  }
+                  if text_grew || new_media_added {
+                    if text_grew {
+                      existing.content = clean_text.clone();
+                    }
                     mutated = true;
                     any_new_or_grown = true;
-                    updated_action_msgs.push((existing.id.clone(), clean_text.clone()));
+                    if !existing.content.trim().is_empty() {
+                      updated_action_msgs.push((existing.id.clone(), existing.content.clone()));
+                    }
                     push_events.push((
                       existing.id.clone(),
                       crate::self_hosted_sync::SyncEventPayload::DirectMessageUpsert {
@@ -1339,6 +1546,7 @@ impl SessionManager {
                   continue;
                 }
                 let created_at_ms = if created_ms > 0 { created_ms } else { now_ms() };
+                let has_media_only = clean_text.trim().is_empty() && !cached_media.is_empty();
                 let new_msg = GroupChatMessage {
                   id: msg_id.clone(),
                   role: "assistant".to_string(),
@@ -1352,18 +1560,20 @@ impl SessionManager {
                   stage_label: None,
                   hop_depth: 0,
                   auto_routed_channel: None,
-                  media: Vec::new(),
+                  media: cached_media,
                   pending_approval: None,
                   remote_id: Some(rid),
                   note_actions: Vec::new(),
                   reply_to_id: None,
                   task: None,
                 };
-                updated_action_msgs.push((msg_id.clone(), clean_text.clone()));
+                if !clean_text.trim().is_empty() {
+                  updated_action_msgs.push((msg_id.clone(), clean_text.clone()));
+                }
                 if notify_info.is_none() {
                   let preview = Self::format_notification_preview(
                     &clean_text,
-                    false,
+                    has_media_only,
                     mgr.ui_english.load(Ordering::Relaxed),
                   );
                   notify_info = Some((format!("Dot · {alias}"), preview));
@@ -1405,7 +1615,7 @@ impl SessionManager {
         }
 
         if any_new_or_grown {
-          idle_deadline = (tokio::time::Instant::now() + std::time::Duration::from_secs(180)).min(hard_deadline);
+          idle_deadline = (tokio::time::Instant::now() + std::time::Duration::from_secs(600)).min(hard_deadline);
         }
         if let Some(snap_out) = emitted_snap {
           mgr.emit_snapshot(&app_h, &snap_out);
@@ -1523,9 +1733,9 @@ impl SessionManager {
     let mgr = Arc::clone(self);
     let app_h = app.clone();
     tauri::async_runtime::spawn(async move {
-      let hard_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+      let hard_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1800);
       let mut idle_deadline =
-        (tokio::time::Instant::now() + std::time::Duration::from_secs(180)).min(hard_deadline);
+        (tokio::time::Instant::now() + std::time::Duration::from_secs(600)).min(hard_deadline);
       let initial_id_set: HashSet<String> = meta.initial_remote_ids.iter().cloned().collect();
       let single_initial = meta.initial_remote_ids.len() == 1;
 
@@ -1574,7 +1784,7 @@ impl SessionManager {
         }
 
         if snap.in_progress {
-          idle_deadline = (tokio::time::Instant::now() + std::time::Duration::from_secs(180)).min(hard_deadline);
+          idle_deadline = (tokio::time::Instant::now() + std::time::Duration::from_secs(600)).min(hard_deadline);
         }
 
         let mut any_new_or_grown = false;
@@ -1750,7 +1960,7 @@ impl SessionManager {
         }
 
         if any_new_or_grown {
-          idle_deadline = (tokio::time::Instant::now() + std::time::Duration::from_secs(180)).min(hard_deadline);
+          idle_deadline = (tokio::time::Instant::now() + std::time::Duration::from_secs(600)).min(hard_deadline);
         }
         if let Some(snap_out) = emitted_snap {
           mgr.emit_snapshot(&app_h, &snap_out);

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-mark-manager-ui-painted"
+description = "Enables the mark_manager_ui_painted command without any pre-configured scope."
+commands.allow = ["mark_manager_ui_painted"]
+
+[[permission]]
+identifier = "deny-mark-manager-ui-painted"
+description = "Denies the mark_manager_ui_painted command without any pre-configured scope."
+commands.deny = ["mark_manager_ui_painted"]

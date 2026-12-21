@@ -1564,12 +1564,11 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   }
 
   private func finishSavedFileUi(destination: URL, filename: String, mimeType: String) {
-    let isImage = IosMediaSaver.isPhotoLibraryImage(
+    if let mediaKind = IosMediaSaver.photoLibraryMediaKind(
       mimeType: mimeType,
       pathExtension: destination.pathExtension
-    )
-    if isImage {
-      IosMediaSaver.saveImageFileToPhotoLibrary(fileUrl: destination) { [weak self] savedToPhotos in
+    ) {
+      IosMediaSaver.saveMediaFileToPhotoLibrary(fileUrl: destination, kind: mediaKind) { [weak self] savedToPhotos in
         guard let self = self else { return }
         if savedToPhotos {
           self.presentDownloadCompletedAlert(

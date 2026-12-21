@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.content.MutableContextWrapper
 import android.content.pm.PackageManager
@@ -1213,9 +1214,10 @@ class AccountWebActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         AccountSessionCoordinator.attachActivity(this)
         buildNativeHierarchy()
+        val dark = isDarkUi()
         WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = true
-            isAppearanceLightNavigationBars = true
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
         }
 
         onBackPressedDispatcher.addCallback(
@@ -1296,9 +1298,29 @@ class AccountWebActivity : AppCompatActivity() {
         ).toInt()
     }
 
+    private fun isDarkUi(): Boolean {
+        val prefs = applicationContext.getSharedPreferences("maam_ui_prefs", Context.MODE_PRIVATE)
+        return if (prefs.contains("effective_dark")) {
+            prefs.getBoolean("effective_dark", false)
+        } else {
+            (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
+        }
+    }
+
     private fun buildNativeHierarchy() {
+        val dark = isDarkUi()
+        val rootBg = Color.parseColor(if (dark) "#0F141F" else "#F7F7F7")
+        val topBarBg = Color.parseColor(if (dark) "#151B28" else "#EDEDED")
+        val titleColor = Color.parseColor(if (dark) "#F1F5F9" else "#191919")
+        val btnTextColor = Color.parseColor(if (dark) "#E2E8F0" else "#191919")
+        val popupBg = Color.parseColor(if (dark) "#0F141F" else "#FFFFFF")
+        val popupHeaderBg = Color.parseColor(if (dark) "#151B28" else "#F2F5FA")
+        val primaryTextColor = Color.parseColor(if (dark) "#F1F5F9" else "#111827")
+        val bannerBg = Color.parseColor(if (dark) "#182133" else "#FFFFFF")
+        val bannerStroke = Color.parseColor(if (dark) "#334155" else "#CBD5E1")
+
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#F7F7F7"))
+            setBackgroundColor(rootBg)
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1316,7 +1338,7 @@ class AccountWebActivity : AppCompatActivity() {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#EDEDED"))
+            setBackgroundColor(topBarBg)
             setPadding(dp(10), dp(6), dp(12), dp(6))
             minimumHeight = dp(52)
             layoutParams = LinearLayout.LayoutParams(
@@ -1328,6 +1350,13 @@ class AccountWebActivity : AppCompatActivity() {
         backBtn = Button(this).apply {
             textSize = 13f
             isAllCaps = false
+            setTextColor(btnTextColor)
+            if (dark) {
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#1E293B"))
+                    cornerRadius = dp(8).toFloat()
+                }
+            }
             setOnClickListener {
                 if (popupWebView != null) {
                     destroyPopupWebView()
@@ -1338,7 +1367,7 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         headerTitleView = TextView(this).apply {
-            setTextColor(Color.parseColor("#191919"))
+            setTextColor(titleColor)
             textSize = 15f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -1353,6 +1382,13 @@ class AccountWebActivity : AppCompatActivity() {
         refreshBtn = Button(this).apply {
             textSize = 13f
             isAllCaps = false
+            setTextColor(btnTextColor)
+            if (dark) {
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#1E293B"))
+                    cornerRadius = dp(8).toFloat()
+                }
+            }
             setOnClickListener {
                 val target = popupWebView ?: mainWebView
                 if (target != null) {
@@ -1400,7 +1436,7 @@ class AccountWebActivity : AppCompatActivity() {
         popupOverlayRoot = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setBackgroundColor(Color.WHITE)
+            setBackgroundColor(popupBg)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1410,7 +1446,7 @@ class AccountWebActivity : AppCompatActivity() {
         val popupHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#F2F5FA"))
+            setBackgroundColor(popupHeaderBg)
             setPadding(dp(12), dp(6), dp(10), dp(6))
             minimumHeight = dp(48)
             layoutParams = LinearLayout.LayoutParams(
@@ -1421,7 +1457,7 @@ class AccountWebActivity : AppCompatActivity() {
 
         popupDomainLabel = TextView(this).apply {
             text = ""
-            setTextColor(Color.parseColor("#111827"))
+            setTextColor(primaryTextColor)
             textSize = 13f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -1435,6 +1471,7 @@ class AccountWebActivity : AppCompatActivity() {
         closePopupBtn = Button(this).apply {
             textSize = 12f
             isAllCaps = false
+            setTextColor(btnTextColor)
             setOnClickListener {
                 destroyPopupWebView()
             }
@@ -1461,9 +1498,9 @@ class AccountWebActivity : AppCompatActivity() {
             setPadding(dp(12), dp(8), dp(8), dp(8))
             elevation = dp(6).toFloat()
             background = GradientDrawable().apply {
-                setColor(Color.WHITE)
+                setColor(bannerBg)
                 cornerRadius = dp(12).toFloat()
-                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+                setStroke(dp(1), bannerStroke)
             }
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1476,7 +1513,7 @@ class AccountWebActivity : AppCompatActivity() {
 
         downloadBannerText = TextView(this).apply {
             text = ""
-            setTextColor(Color.parseColor("#111827"))
+            setTextColor(primaryTextColor)
             textSize = 12.5f
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END

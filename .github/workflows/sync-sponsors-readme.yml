@@ -43,6 +43,9 @@ jobs:
 
           zh_url = os.environ["SPONSORS_README_URL"].strip()
           en_url = os.environ.get("SPONSORS_README_EN_URL", "").strip()
+          if not en_url and zh_url:
+              sep = "&" if "?" in zh_url else "?"
+              en_url = f"{zh_url}{sep}lang=en"
           zh_snippet = fetch_snippet(zh_url)
           en_snippet = fetch_snippet(en_url) if en_url else zh_snippet
 

@@ -407,7 +407,12 @@ async function refreshProxyHealth(providerId: ProviderId): Promise<void> {
 
 const ICON_PROXY_STATUS = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M2.3 8h11.4"/><path d="M8 2a8.6 8.6 0 0 1 2.4 6A8.6 8.6 0 0 1 8 14a8.6 8.6 0 0 1-2.4-6A8.6 8.6 0 0 1 8 2z"/></svg>`;
 
-type SettingsTab = "general" | "appearance" | "automation" | "notifications" | "integrations" | "network";
+type SettingsTab = "general" | "appearance" | "automation" | "broadcast" | "notifications" | "integrations" | "network";
+
+const BROADCAST_PROMPT_STORAGE_KEY = "diehao_broadcast_prompt";
+const BROADCAST_CHANNEL_STORAGE_KEY = "diehao_broadcast_channel";
+const BROADCAST_DEFAULT_PROMPT = "你好";
+const BROADCAST_PROTOCOL_PROVIDERS: readonly ProviderId[] = ["muse", "hark", "cue", "xiaodou", "dot", "gemini"];
 
 type ModalMode =
   | { kind: "none" }
@@ -431,6 +436,7 @@ type ModalMode =
       subFetching?: boolean;
       subError?: string;
       subTestMap?: Record<string, ProxyPoolSubLatency>;
+      testTargetProviderId?: string;
       testing?: boolean;
       testResults?: ProxyPoolNodeTestResult[];
       saving?: boolean;
@@ -613,6 +619,10 @@ type ModalMode =
       translationTargetLang: string;
       translationSecondaryLang: string;
       translationMuseUuids: string[];
+      broadcastChannel: string;
+      broadcastPrompt: string;
+      broadcastSending?: boolean;
+      broadcastProgress?: { total: number; done: number; succeeded: number; failed: number; errors: string[] } | null;
       error?: string;
       saving?: boolean;
     }
@@ -791,6 +801,7 @@ const groupApprovalInputDrafts: Record<string, string> = {};
 const mediaObjectUrlCache = new Map<string, string>();
 const mediaLoadingPromises = new Map<string, Promise<CachedMediaPayload>>();
 const mediaImageDimensions = new Map<string, { width: number; height: number }>();
+const mediaVideoDimensions = new Map<string, { width: number; height: number }>();
 const pdfPreviewPagesCache = new Map<string, { pageCount: number; pages: string[] }>();
 const pdfPreviewLoadingPromises = new Map<string, Promise<{ pageCount: number; pages: string[] }>>();
 let pdfWorkerConfigured = false;
@@ -1474,9 +1485,20 @@ function renderMessageMediaHtml(
     localPath?: string | null;
     textPreview?: string | null;
     sizeBytes?: number | null;
-  }>
+  }>,
+  ctx?: { providerId?: string | null; accountUuid?: string | null }
 ): string {
   if (!mediaItems || mediaItems.length === 0) return "";
+  const isMobile = isMobilePlatform(snapshot?.platform);
+  const saveMediaUrlAttrs = (safeUrl: string, safeName: string, safeMime: string) => {
+    const pid = ctx?.providerId ? ` data-media-save-provider="${escapeHtml(ctx.providerId)}"` : "";
+    const uid = ctx?.accountUuid ? ` data-media-save-account="${escapeHtml(ctx.accountUuid)}"` : "";
+    return `data-media-save-url="${safeUrl}" data-media-save-name="${safeName}" data-media-save-mime="${safeMime}"${pid}${uid}`;
+  };
+  const canSaveRawUrl = (raw: string) =>
+    isSafeExternalHttpUrl(raw) || raw.trim().toLowerCase().startsWith("data:");
+  const imgSaveLabel = isMobile ? tHtml("保存到相册") : tHtml("保存");
+  const videoSaveLabel = isMobile ? tHtml("保存到相册") : tHtml("保存到下载");
   const cards = mediaItems
     .map((m) => {
       const displayName = m.name?.trim() || t("附件");
@@ -1513,22 +1535,35 @@ function renderMessageMediaHtml(
             >${imgTag}</button>
             ${
               m.localPath
-                ? `<div class="group-media-doc-ops"><button class="mini-link-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${tHtml("保存")}</button></div>`
-                : ""
+                ? `<div class="group-media-doc-ops"><button class="mini-link-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${imgSaveLabel}</button></div>`
+                : canSaveRawUrl(m.url)
+                  ? `<div class="group-media-doc-ops"><button class="mini-link-btn" ${saveMediaUrlAttrs(safeUrl, safeName, safeMime)} type="button">${imgSaveLabel}</button></div>`
+                  : ""
             }
           </div>
         `;
       }
 
       if (m.kind === "video") {
+        const videoKey = m.localPath || m.url;
+        const cachedVideoDim = videoKey ? mediaVideoDimensions.get(videoKey) : undefined;
+        const videoStyleAttr = cachedVideoDim
+          ? ` style="width:${cachedVideoDim.width}px;height:${cachedVideoDim.height}px"`
+          : "";
         const srcAttr = m.localPath
           ? `${readyBlob ? `src="${escapeHtml(readyBlob)}" ` : ""}data-cache-file="${safeCache}"`
           : `src="${safeUrl}"`;
         return `
           <div class="group-media-video-wrap">
-            <video class="group-media-video" ${srcAttr} controls preload="metadata"></video>
+            <video class="group-media-video" data-video-key="${escapeHtml(videoKey)}"${videoStyleAttr} ${srcAttr} controls preload="metadata"></video>
             <div class="group-media-doc-ops">
-              ${m.localPath ? `<button class="mini-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${tHtml("保存到下载")}</button>` : ""}
+              ${
+                m.localPath
+                  ? `<button class="mini-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${videoSaveLabel}</button>`
+                  : canSaveRawUrl(m.url)
+                    ? `<button class="mini-btn" ${saveMediaUrlAttrs(safeUrl, safeName, safeMime)} type="button">${videoSaveLabel}</button>`
+                    : ""
+              }
               ${!m.localPath && isSafeExternalHttpUrl(m.url) ? `<a class="mini-btn" href="${safeUrl}" target="_blank" rel="noopener noreferrer">${tHtml("打开链接")}</a>` : ""}
             </div>
           </div>
@@ -2973,13 +3008,22 @@ function syncDesktopLeftPaneWidthToBackend(immediate = false): void {
     if (stageRect && (stageRect.width < 40 || stageRect.height < 40)) {
       return;
     }
+    if (window.scrollX !== 0 || window.scrollY !== 0) {
+      window.scrollTo(0, 0);
+    }
+    if (document.documentElement.scrollTop !== 0) {
+      document.documentElement.scrollTop = 0;
+    }
+    if (document.body.scrollTop !== 0) {
+      document.body.scrollTop = 0;
+    }
     const rawWidth = stageRect ? stageRect.left + 1 : getDesktopLeftPaneWidth();
-    const headerBottom = headerEl ? headerEl.getBoundingClientRect().bottom : 52;
+    const headerBottom = headerEl ? headerEl.getBoundingClientRect().bottom : 130;
     const rawTop = stageRect ? Math.max(headerBottom, stageRect.top + 1) : headerBottom;
     const rawRightInset = stageRect && vw > 0 ? vw - stageRect.right + 1 : 15;
     const rawBottomInset = stageRect && vh > 0 ? vh - stageRect.bottom + 1 : 15;
     const width = Number.isFinite(rawWidth) ? Math.max(0, rawWidth) : getDesktopLeftPaneWidth();
-    const topOffset = Number.isFinite(rawTop) && rawTop > 0 ? rawTop : 52;
+    const topOffset = Number.isFinite(rawTop) && rawTop > 0 ? rawTop : 130;
     const rightInset = Number.isFinite(rawRightInset) ? Math.max(0, rawRightInset) : 15;
     const bottomInset = Number.isFinite(rawBottomInset) ? Math.max(0, rawBottomInset) : 15;
     const key = `${width.toFixed(1)}|${topOffset.toFixed(1)}|${rightInset.toFixed(1)}|${bottomInset.toFixed(1)}|${vw.toFixed(1)}|${vh.toFixed(1)}`;
@@ -4153,9 +4197,21 @@ function renderSidebarQuotaStrip(acc: AccountRecord, summary: SidebarQuotaSummar
 
 let activeQuotaHoverKey = "";
 let activeQuotaHoverHtml = "";
+const QUOTA_HOVER_DELAY_MS = 2000;
+let pendingQuotaHoverKey = "";
+let quotaHoverShowTimer: number | null = null;
 let suppressQuotaScrollHideUntil = 0;
 
+function cancelQuotaHoverTimer(): void {
+  if (quotaHoverShowTimer !== null) {
+    window.clearTimeout(quotaHoverShowTimer);
+    quotaHoverShowTimer = null;
+  }
+  pendingQuotaHoverKey = "";
+}
+
 function hideQuotaHoverPopover(): void {
+  cancelQuotaHoverTimer();
   activeQuotaHoverKey = "";
   activeQuotaHoverHtml = "";
   const el = document.querySelector<HTMLElement>("#wx-quota-hover-popover");
@@ -4368,8 +4424,15 @@ const welfareState: {
   unclaimedCount: 0,
 };
 
-function trackSponsorImpressions(items: SponsorItem[], slot: "welfare" | "proxy_pool"): void {
-  const prefix = slot === "proxy_pool" ? "sp.pp.imp." : "sp.imp.";
+function trackSponsorImpressions(items: SponsorItem[], slot: "welfare" | "proxy_pool" | "banner" | "sidebar_card"): void {
+  const prefix =
+    slot === "proxy_pool"
+      ? "sp.pp.imp."
+      : slot === "banner"
+        ? "sp.bn.imp."
+        : slot === "sidebar_card"
+          ? "sp.sb.imp."
+          : "sp.imp.";
   for (const sp of items) {
     if (!sp?.id) continue;
     const key = `${prefix}${sp.id}`;
@@ -4379,7 +4442,7 @@ function trackSponsorImpressions(items: SponsorItem[], slot: "welfare" | "proxy_
   }
 }
 
-function isSponsorInSlot(item: SponsorItem, slot: "welfare" | "proxy_pool"): boolean {
+function isSponsorInSlot(item: SponsorItem, slot: "welfare" | "proxy_pool" | "banner" | "sidebar_card"): boolean {
   const pls = Array.isArray(item.placements) && item.placements.length > 0 ? item.placements : ["welfare"];
   if (slot === "welfare") {
     return pls.includes("welfare") || pls.includes("sponsor_page");
@@ -4397,6 +4460,673 @@ function getActiveProxyPoolSponsors(): SponsorItem[] {
   const sp = welfareState.sponsors;
   if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
   return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "proxy_pool"));
+}
+
+function getActiveBannerSponsors(): SponsorItem[] {
+  const sp = welfareState.sponsors;
+  if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
+  return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "banner"));
+}
+
+function getActiveSidebarSponsors(): SponsorItem[] {
+  const sp = welfareState.sponsors;
+  if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
+  return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "sidebar_card"));
+}
+
+function isSponsorBannerDismissible(): boolean {
+  return Boolean(welfareState.sponsors?.bannerDismissible);
+}
+
+function getSponsorSidebarLayout(): "carousel" | "dual" {
+  return welfareState.sponsors?.sidebarLayout === "dual" ? "dual" : "carousel";
+}
+
+const SPONSOR_BANNER_DISMISS_KEY = "maam_sponsor_banner_dismiss_v1";
+const SPONSOR_BANNER_HIDDEN_KEY = "maam_sponsor_banner_hidden_v1";
+const SPONSOR_BANNER_DISMISS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+let sponsorBannerDismissed = false;
+let sponsorBannerIndex = 0;
+let sponsorBannerHoverPaused = false;
+let sponsorBannerTimer: number | null = null;
+let sponsorBannerTimerKey = "";
+
+let sponsorSidebarIndex = 0;
+let sponsorSidebarHoverPaused = false;
+let sponsorSidebarTimer: number | null = null;
+let sponsorSidebarTimerKey = "";
+
+function getSponsorSlideDurationMs(item?: SponsorItem): number {
+  const customSec = Number(item?.durationSec ?? 0);
+  if (Number.isFinite(customSec) && customSec >= 2) {
+    return Math.min(120, Math.round(customSec)) * 1000;
+  }
+  const globalSec = Number(welfareState.sponsors?.carouselIntervalSec ?? 6);
+  const clamped = Number.isFinite(globalSec) && globalSec >= 2 ? Math.min(120, Math.round(globalSec)) : 6;
+  return clamped * 1000;
+}
+
+function isSponsorBannerPermanentlyHidden(): boolean {
+  try {
+    return localStorage.getItem(SPONSOR_BANNER_HIDDEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function setSponsorBannerPermanentlyHidden(hidden: boolean): void {
+  try {
+    if (hidden) {
+      localStorage.setItem(SPONSOR_BANNER_HIDDEN_KEY, "1");
+    } else {
+      localStorage.removeItem(SPONSOR_BANNER_HIDDEN_KEY);
+      localStorage.removeItem(SPONSOR_BANNER_DISMISS_KEY);
+    }
+  } catch {
+  }
+  sponsorBannerDismissed = hidden;
+  if (hidden) {
+    syncSponsorBannerRotation(0);
+    syncSponsorSidebarRotation(0);
+  }
+  lastSyncedDesktopLayoutKey = "";
+  rerenderPreservingScroll();
+  syncDesktopLeftPaneWidthToBackend(true);
+}
+
+function dismissSponsorBannerTemporarily(items: SponsorItem[]): void {
+  if (!isSponsorBannerDismissible()) return;
+  sponsorBannerDismissed = true;
+  try {
+    const payload = {
+      until: Date.now() + SPONSOR_BANNER_DISMISS_TTL_MS,
+      ids: items.map((it) => it.id).filter(Boolean),
+    };
+    localStorage.setItem(SPONSOR_BANNER_DISMISS_KEY, JSON.stringify(payload));
+  } catch {
+  }
+}
+
+function isSponsorBannerSuppressed(items: SponsorItem[]): boolean {
+  if (items.length === 0) return true;
+  if (!isSponsorBannerDismissible()) return false;
+  if (sponsorBannerDismissed || isSponsorBannerPermanentlyHidden()) return true;
+  try {
+    const raw = localStorage.getItem(SPONSOR_BANNER_DISMISS_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { until?: number; ids?: string[] };
+    if (!parsed || typeof parsed.until !== "number" || Date.now() >= parsed.until) {
+      localStorage.removeItem(SPONSOR_BANNER_DISMISS_KEY);
+      return false;
+    }
+    const seenIds = new Set(Array.isArray(parsed.ids) ? parsed.ids : []);
+    const hasNewSponsor = items.some((it) => it.id && !seenIds.has(it.id));
+    return !hasNewSponsor;
+  } catch {
+    return false;
+  }
+}
+
+function getVisibleBannerSponsors(): SponsorItem[] {
+  const items = getActiveBannerSponsors();
+  return isSponsorBannerSuppressed(items) ? [] : items;
+}
+
+function getVisibleSidebarSponsors(): SponsorItem[] {
+  const items = getActiveSidebarSponsors();
+  return isSponsorBannerSuppressed(items) ? [] : items;
+}
+
+function getVisibleBannerSponsorsForMode(mode: "desktop" | "mobile"): SponsorItem[] {
+  const direct = getVisibleBannerSponsors();
+  if (direct.length > 0) return direct;
+  return mode === "mobile" ? getVisibleSidebarSponsors() : [];
+}
+
+function currentBannerMode(): "desktop" | "mobile" {
+  return snapshot && isMobilePlatform(snapshot.platform) ? "mobile" : "desktop";
+}
+
+function syncSponsorBannerRotation(itemCount: number, forceRestart = false): void {
+  if (itemCount <= 1) {
+    if (sponsorBannerTimer !== null) {
+      window.clearTimeout(sponsorBannerTimer);
+      sponsorBannerTimer = null;
+    }
+    sponsorBannerTimerKey = "";
+    return;
+  }
+  const items = getVisibleBannerSponsorsForMode(currentBannerMode());
+  if (items.length <= 1) {
+    syncSponsorBannerRotation(0);
+    return;
+  }
+  const curIdx = sponsorBannerIndex % items.length;
+  const curItem = items[curIdx];
+  const delayMs = getSponsorSlideDurationMs(curItem);
+  const key = `${curIdx}|${curItem?.id ?? ""}|${delayMs}|${items.length}`;
+  if (!forceRestart && sponsorBannerTimer !== null && sponsorBannerTimerKey === key) {
+    return;
+  }
+  if (sponsorBannerTimer !== null) {
+    window.clearTimeout(sponsorBannerTimer);
+    sponsorBannerTimer = null;
+  }
+  sponsorBannerTimerKey = key;
+  sponsorBannerTimer = window.setTimeout(() => {
+    sponsorBannerTimer = null;
+    sponsorBannerTimerKey = "";
+    const latest = getVisibleBannerSponsorsForMode(currentBannerMode());
+    if (latest.length <= 1) return;
+    if (sponsorBannerHoverPaused || document.visibilityState === "hidden" || modal.kind !== "none") {
+      syncSponsorBannerRotation(latest.length, true);
+      return;
+    }
+    sponsorBannerIndex = (sponsorBannerIndex + 1) % latest.length;
+    patchSponsorBannerStripInPlace();
+  }, delayMs);
+}
+
+function syncSponsorSidebarRotation(itemCount: number, forceRestart = false): void {
+  if (itemCount <= 1) {
+    if (sponsorSidebarTimer !== null) {
+      window.clearTimeout(sponsorSidebarTimer);
+      sponsorSidebarTimer = null;
+    }
+    sponsorSidebarTimerKey = "";
+    return;
+  }
+  const items = getVisibleSidebarSponsors();
+  const isDualFixed = items.length === 2 && getSponsorSidebarLayout() === "dual";
+  if (items.length <= 1 || isDualFixed) {
+    syncSponsorSidebarRotation(0);
+    return;
+  }
+  const curIdx = sponsorSidebarIndex % items.length;
+  const curItem = items[curIdx];
+  const delayMs = getSponsorSlideDurationMs(curItem);
+  const key = `${curIdx}|${curItem?.id ?? ""}|${delayMs}|${items.length}`;
+  if (!forceRestart && sponsorSidebarTimer !== null && sponsorSidebarTimerKey === key) {
+    return;
+  }
+  if (sponsorSidebarTimer !== null) {
+    window.clearTimeout(sponsorSidebarTimer);
+    sponsorSidebarTimer = null;
+  }
+  sponsorSidebarTimerKey = key;
+  sponsorSidebarTimer = window.setTimeout(() => {
+    sponsorSidebarTimer = null;
+    sponsorSidebarTimerKey = "";
+    const latest = getVisibleSidebarSponsors();
+    const latestDual = latest.length === 2 && getSponsorSidebarLayout() === "dual";
+    if (latest.length <= 1 || latestDual) return;
+    if (sponsorSidebarHoverPaused || document.visibilityState === "hidden" || modal.kind !== "none") {
+      syncSponsorSidebarRotation(latest.length, true);
+      return;
+    }
+    sponsorSidebarIndex = (sponsorSidebarIndex + 1) % latest.length;
+    patchSidebarSponsorZoneInPlace();
+  }, delayMs);
+}
+
+function renderSponsorBannerStrip(mode: "desktop" | "mobile"): string {
+  const items = getVisibleBannerSponsorsForMode(mode);
+  if (items.length === 0) return "";
+  if (sponsorBannerIndex >= items.length) sponsorBannerIndex = 0;
+  const sp = items[sponsorBannerIndex];
+  if (!sp) return "";
+
+  const effectiveSlot = isSponsorInSlot(sp, "banner") ? "banner" : "sidebar_card";
+  const imgSrc =
+    mode === "mobile"
+      ? (sp.mobileBannerUrl || "").trim()
+      : (sp.desktopBannerUrl || "").trim();
+  const tone =
+    sp.bannerTone === "blue" || sp.bannerTone === "emerald" || sp.bannerTone === "amber"
+      ? sp.bannerTone
+      : "default";
+  const badgeTone = sp.badgeTone === "hot" || sp.badgeTone === "new" ? sp.badgeTone : "accent";
+  const badgeHtml = sp.badge
+    ? `<span class="welfare-sponsor-badge tone-${badgeTone}">${escapeHtml(sp.badge)}</span>`
+    : "";
+  const previewHtml =
+    sp.visibility === "admin_only"
+      ? `<span class="welfare-sponsor-badge tone-preview">${tHtml("仅管理员")}</span>`
+      : "";
+  const dotsHtml =
+    items.length > 1
+      ? `<div class="sponsor-banner-dots" role="tablist" aria-label="${tHtml("切换横幅")}">${items
+          .map(
+            (it, idx) =>
+              `<button class="sponsor-banner-dot ${idx === sponsorBannerIndex ? "active" : ""}" data-sponsor-banner-idx="${idx}" title="${escapeHtml(it.name)}" type="button"></button>`
+          )
+          .join("")}</div>`
+      : "";
+  const closeBtn = isSponsorBannerDismissible()
+    ? `<button class="sponsor-banner-close" data-sponsor-banner-close="1" title="${tHtml("关闭（7 天内不再显示，可在设置 → 外观中永久关闭）")}" aria-label="${tHtml("关闭横幅")}" type="button">×</button>`
+    : "";
+
+  if (imgSrc) {
+    if (mode === "mobile") {
+      const hasExtBar = Boolean(dotsHtml || previewHtml || closeBtn);
+      return `
+        <div class="sponsor-banner-mobile-wrap" data-sponsor-banner-root="1" data-sponsor-banner-id="${escapeHtml(sp.id)}" data-sponsor-banner-slot="${effectiveSlot}">
+          <div class="sponsor-banner-strip is-mobile is-image">
+            <button class="sponsor-banner-img-btn" data-sponsor-visit="${escapeHtml(sp.linkUrl)}" data-sponsor-id="${escapeHtml(sp.id)}" data-sponsor-slot="${effectiveSlot}" data-sponsor-coupon="${escapeHtml(sp.couponCode || "")}" title="${escapeHtml(sp.name)}${sp.tagline ? ` · ${escapeHtml(sp.tagline)}` : ""}" type="button">
+              <img class="sponsor-banner-img" src="${escapeHtml(imgSrc)}" alt="${escapeHtml(sp.name)}" draggable="false" />
+            </button>
+          </div>
+          ${
+            hasExtBar
+              ? `<div class="sponsor-banner-ext-bar">
+                  <div class="sponsor-banner-ext-left">
+                    <span class="sponsor-banner-ad-tag is-inline">${tHtml("赞助")}</span>
+                    ${previewHtml}
+                  </div>
+                  <div class="sponsor-banner-ext-right">
+                    ${dotsHtml}
+                    ${closeBtn}
+                  </div>
+                </div>`
+              : ""
+          }
+        </div>
+      `;
+    }
+    return `
+      <div class="sponsor-banner-strip is-desktop is-image" data-sponsor-banner-root="1" data-sponsor-banner-id="${escapeHtml(sp.id)}" data-sponsor-banner-slot="${effectiveSlot}">
+        <button class="sponsor-banner-img-btn" data-sponsor-visit="${escapeHtml(sp.linkUrl)}" data-sponsor-id="${escapeHtml(sp.id)}" data-sponsor-slot="${effectiveSlot}" data-sponsor-coupon="${escapeHtml(sp.couponCode || "")}" title="${escapeHtml(sp.name)}${sp.tagline ? ` · ${escapeHtml(sp.tagline)}` : ""}" type="button">
+          <img class="sponsor-banner-img" src="${escapeHtml(imgSrc)}" alt="${escapeHtml(sp.name)}" draggable="false" />
+        </button>
+        <div class="sponsor-banner-side-meta">
+          <span class="sponsor-banner-ad-tag">${tHtml("赞助")}</span>
+          ${previewHtml}
+          ${dotsHtml}
+          ${closeBtn}
+        </div>
+      </div>
+    `;
+  }
+
+  const initial = Array.from((sp.name || "").trim())[0]?.toUpperCase() || "★";
+  const logoHtml = sp.logoUrl
+    ? `<img src="${escapeHtml(sp.logoUrl)}" alt="${escapeHtml(sp.name)}" class="sponsor-banner-logo-img" draggable="false" />`
+    : `<span>${escapeHtml(initial)}</span>`;
+  const couponBtn =
+    sp.couponCode && mode === "desktop"
+      ? `<button class="sponsor-banner-coupon" data-sponsor-copy="${escapeHtml(sp.couponCode)}" data-sponsor-id="${escapeHtml(sp.id)}" title="${tHtml("点击复制优惠码")}" type="button"><span>${tHtml("码")}</span><code>${escapeHtml(sp.couponCode)}</code></button>`
+      : "";
+
+  return `
+    <div class="sponsor-banner-strip is-${mode} is-rich tone-${tone}" data-sponsor-banner-root="1" data-sponsor-banner-id="${escapeHtml(sp.id)}" data-sponsor-banner-slot="${effectiveSlot}">
+      <div class="sponsor-banner-main" data-sponsor-visit="${escapeHtml(sp.linkUrl)}" data-sponsor-id="${escapeHtml(sp.id)}" data-sponsor-slot="${effectiveSlot}" data-sponsor-coupon="${escapeHtml(sp.couponCode || "")}" role="button" tabindex="0">
+        <div class="sponsor-banner-logo">${logoHtml}</div>
+        <div class="sponsor-banner-text">
+          <div class="sponsor-banner-title-row">
+            <span class="sponsor-banner-name">${escapeHtml(sp.name)}</span>
+            ${mode === "mobile" ? `<span class="sponsor-banner-ad-tag is-inline">${tHtml("赞助")}</span>` : ""}
+            ${sp.category ? `<span class="sponsor-banner-cat">${escapeHtml(sp.category)}</span>` : ""}
+            ${badgeHtml}
+            ${previewHtml}
+          </div>
+          ${sp.tagline ? `<div class="sponsor-banner-tagline">${escapeHtml(sp.tagline)}</div>` : ""}
+        </div>
+      </div>
+      <div class="sponsor-banner-actions">
+        ${couponBtn}
+        <button class="sponsor-banner-cta" data-sponsor-visit="${escapeHtml(sp.linkUrl)}" data-sponsor-id="${escapeHtml(sp.id)}" data-sponsor-slot="${effectiveSlot}" data-sponsor-coupon="${escapeHtml(sp.couponCode || "")}" type="button">${escapeHtml(sp.ctaText || t("前往了解"))} ↗</button>
+        ${dotsHtml}
+        ${mode === "desktop" ? `<span class="sponsor-banner-ad-tag">${tHtml("赞助")}</span>` : ""}
+        ${closeBtn}
+      </div>
+    </div>
+  `;
+}
+
+function renderSidebarSponsorCardHtml(
+  sp: SponsorItem,
+  opts: { compact: boolean; mobile: boolean }
+): string {
+  const imgSrc = (sp.sidebarImageUrl || "").trim();
+  const tone =
+    sp.bannerTone === "blue" || sp.bannerTone === "emerald" || sp.bannerTone === "amber"
+      ? sp.bannerTone
+      : "default";
+  const previewHtml =
+    sp.visibility === "admin_only"
+      ? `<span class="welfare-sponsor-badge tone-preview">${tHtml("仅管理员")}</span>`
+      : "";
+  const compactCls = opts.compact ? " is-compact" : "";
+
+  if (imgSrc) {
+    return `
+      <div class="sp-zone-card is-poster${compactCls}" data-sponsor-visit="${escapeHtml(sp.linkUrl)}" data-sponsor-id="${escapeHtml(sp.id)}" data-sponsor-slot="sidebar_card" data-sponsor-coupon="${escapeHtml(sp.couponCode || "")}" role="button" tabindex="0">
+        <div class="sp-zone-poster-wrap">
+          <img class="sp-zone-poster-img" src="${escapeHtml(imgSrc)}" alt="${escapeHtml(sp.name)}" draggable="false" />
+        </div>
+        <div class="sp-zone-poster-foot">
+          <span class="sp-zone-poster-meta">
+            <span class="sp-zone-poster-name">${escapeHtml(sp.name)}${sp.category ? ` · ${escapeHtml(sp.category)}` : ""}</span>
+            ${previewHtml}
+          </span>
+          <span class="sp-zone-cta">${escapeHtml(sp.ctaText || t("前往了解"))} ↗</span>
+        </div>
+      </div>
+    `;
+  }
+
+  const initial = Array.from((sp.name || "").trim())[0]?.toUpperCase() || "★";
+  const logoHtml = sp.logoUrl
+    ? `<img src="${escapeHtml(sp.logoUrl)}" alt="${escapeHtml(sp.name)}" class="sp-zone-logo-img" draggable="false" />`
+    : `<span>${escapeHtml(initial)}</span>`;
+  const couponHtml =
+    sp.couponCode && !opts.compact
+      ? `<button class="sp-zone-coupon" data-sponsor-copy="${escapeHtml(sp.couponCode)}" data-sponsor-id="${escapeHtml(sp.id)}" title="${tHtml("点击复制优惠码")}" type="button"><span>${tHtml("码")}</span><code>${escapeHtml(sp.couponCode)}</code></button>`
+      : `<span class="sp-zone-foot-hint">${tHtml("第三方赞助服务")}</span>`;
+
+  return `
+    <div class="sp-zone-card is-rich tone-${tone}${compactCls}" data-sponsor-visit="${escapeHtml(sp.linkUrl)}" data-sponsor-id="${escapeHtml(sp.id)}" data-sponsor-slot="sidebar_card" data-sponsor-coupon="${escapeHtml(sp.couponCode || "")}" role="button" tabindex="0">
+      <div class="sp-zone-top">
+        <div class="sp-zone-logo">${logoHtml}</div>
+        <div class="sp-zone-title-wrap">
+          <div class="sp-zone-name-row">
+            <span class="sp-zone-name">${escapeHtml(sp.name)}</span>
+            ${sp.category ? `<span class="sp-zone-cat">${escapeHtml(sp.category)}</span>` : ""}
+            ${previewHtml}
+          </div>
+          ${sp.tagline ? `<div class="sp-zone-desc">${escapeHtml(sp.tagline)}</div>` : ""}
+        </div>
+      </div>
+      <div class="sp-zone-foot">
+        ${couponHtml}
+        <span class="sp-zone-cta">${escapeHtml(sp.ctaText || t("前往了解"))} ↗</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderDesktopSidebarSponsorZone(): string {
+  const items = getVisibleSidebarSponsors();
+  if (items.length === 0) return "";
+  if (sponsorSidebarIndex >= items.length) sponsorSidebarIndex = 0;
+
+  const isDualFixed = items.length === 2 && getSponsorSidebarLayout() === "dual";
+  const showCarousel = items.length > 1 && !isDualFixed;
+  const shownItems = isDualFixed ? items.slice(0, 2) : [items[sponsorSidebarIndex]];
+  const shownIds = shownItems.map((it) => it.id).join(",");
+
+  const dotsHtml = showCarousel
+    ? `<div class="sp-zone-dots" role="tablist" aria-label="${tHtml("切换赞助商")}">${items
+        .map(
+          (it, idx) =>
+            `<button class="sp-zone-dot ${idx === sponsorSidebarIndex ? "active" : ""}" data-sponsor-sidebar-idx="${idx}" title="${escapeHtml(it.name)}" type="button"></button>`
+        )
+        .join("")}</div>`
+    : "";
+  const allBtn =
+    getActiveWelfareSponsors().length > 0
+      ? `<button class="sp-zone-all-btn" data-sponsor-open-wall="1" type="button">${items.length > 1 ? tHtml("全部({0})", items.length) : tHtml("全部 ›")}</button>`
+      : "";
+  const closeBtn = isSponsorBannerDismissible()
+    ? `<button class="sp-zone-close-btn" data-sponsor-sidebar-close="1" title="${tHtml("关闭（7 天内不再显示）")}" aria-label="${tHtml("关闭")}" type="button">×</button>`
+    : "";
+
+  const cardsHtml = isDualFixed
+    ? `<div class="sp-zone-dual-stack">${shownItems.map((sp) => renderSidebarSponsorCardHtml(sp, { compact: true, mobile: false })).join("")}</div>`
+    : renderSidebarSponsorCardHtml(shownItems[0], { compact: false, mobile: false });
+
+  return `
+    <div class="sidebar-sponsor-zone" data-sponsor-sidebar-root="1" data-sponsor-sidebar-ids="${escapeHtml(shownIds)}">
+      <div class="sp-zone-head">
+        <span class="sp-zone-label">${tHtml("赞助专区")} <span class="sp-zone-ad-tag">${tHtml("赞助")}</span></span>
+        <div class="sp-zone-controls">
+          ${dotsHtml}
+          ${allBtn}
+          ${closeBtn}
+        </div>
+      </div>
+      ${cardsHtml}
+    </div>
+  `;
+}
+
+function bindSponsorClickTargets(scope: ParentNode): void {
+  scope.querySelectorAll<HTMLElement>("[data-sponsor-copy]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const target = ev.currentTarget as HTMLButtonElement;
+      const code = target.dataset.sponsorCopy ?? "";
+      const spId = target.dataset.sponsorId ?? "";
+      if (spId) trackFeature(`sp.cpy.${spId}`);
+      void copyTextWithFlash(code, target, t("已复制"));
+    });
+  });
+
+  scope.querySelectorAll<HTMLElement>("[data-sponsor-visit]").forEach((el) => {
+    const openSponsorLink = async (target: HTMLElement) => {
+      const url = target.dataset.sponsorVisit ?? "";
+      const spId = target.dataset.sponsorId ?? "";
+      const rawSlot = target.dataset.sponsorSlot;
+      const slot =
+        rawSlot === "proxy_pool"
+          ? "proxy_pool"
+          : rawSlot === "banner"
+            ? "banner"
+            : rawSlot === "sidebar_card"
+              ? "sidebar_card"
+              : "welfare";
+      const coupon = target.dataset.sponsorCoupon ?? "";
+      if (!url) return;
+      if (spId) {
+        trackFeature(
+          slot === "proxy_pool"
+            ? `sp.pp.clk.${spId}`
+            : slot === "banner"
+              ? `sp.bn.clk.${spId}`
+              : slot === "sidebar_card"
+                ? `sp.sb.clk.${spId}`
+                : `sp.clk.${spId}`
+        );
+      }
+      if (coupon && target instanceof HTMLButtonElement && !target.classList.contains("sponsor-banner-img-btn") && !target.classList.contains("welfare-sponsor-banner-box")) {
+        void copyTextWithFlash(coupon, target, t("已复制码"));
+      }
+      await invoke("open_external_url", { url }).catch((err) => {
+        if (snapshot) {
+          snapshot.notice = t("打开链接失败：{0}", String(err));
+          rerenderPreservingScroll();
+        }
+      });
+    };
+    el.addEventListener("click", (ev) => {
+      void openSponsorLink(ev.currentTarget as HTMLElement);
+    });
+    if (el.getAttribute("role") === "button") {
+      el.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          void openSponsorLink(ev.currentTarget as HTMLElement);
+        }
+      });
+    }
+  });
+
+  scope.querySelectorAll<HTMLButtonElement>("[data-sponsor-open-wall]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      void openSponsorsModal(false);
+    });
+  });
+}
+
+function bindSponsorBannerRoot(bannerRoot: HTMLElement): void {
+  const activeBanners = getVisibleBannerSponsorsForMode(currentBannerMode());
+  const curBannerId = bannerRoot.dataset.sponsorBannerId;
+  const curBannerSlot = bannerRoot.dataset.sponsorBannerSlot === "sidebar_card" ? "sidebar_card" : "banner";
+  const curBannerItem = activeBanners.find((it) => it.id === curBannerId);
+  if (curBannerItem) {
+    trackSponsorImpressions([curBannerItem], curBannerSlot);
+  }
+  syncSponsorBannerRotation(activeBanners.length);
+  bannerRoot.addEventListener("mouseenter", () => {
+    sponsorBannerHoverPaused = true;
+  });
+  bannerRoot.addEventListener("mouseleave", () => {
+    sponsorBannerHoverPaused = false;
+  });
+  if (activeBanners.length > 1) {
+    let touchStartX = 0;
+    bannerRoot.addEventListener(
+      "touchstart",
+      (ev) => {
+        touchStartX = ev.touches[0]?.clientX ?? 0;
+      },
+      { passive: true }
+    );
+    bannerRoot.addEventListener(
+      "touchend",
+      (ev) => {
+        const endX = ev.changedTouches[0]?.clientX ?? 0;
+        const dx = endX - touchStartX;
+        if (Math.abs(dx) >= 36) {
+          const len = getVisibleBannerSponsorsForMode(currentBannerMode()).length;
+          if (len > 1) {
+            sponsorBannerIndex = (sponsorBannerIndex + (dx < 0 ? 1 : len - 1)) % len;
+            patchSponsorBannerStripInPlace();
+          }
+        }
+      },
+      { passive: true }
+    );
+  }
+  bannerRoot.querySelectorAll<HTMLButtonElement>("[data-sponsor-banner-idx]").forEach((dot) => {
+    dot.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const nextIdx = Number(dot.dataset.sponsorBannerIdx ?? 0);
+      if (Number.isFinite(nextIdx) && nextIdx !== sponsorBannerIndex) {
+        sponsorBannerIndex = nextIdx;
+        patchSponsorBannerStripInPlace();
+      }
+    });
+  });
+  bannerRoot.querySelector<HTMLButtonElement>("[data-sponsor-banner-close]")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    dismissSponsorBannerTemporarily([...getActiveBannerSponsors(), ...getActiveSidebarSponsors()]);
+    syncSponsorBannerRotation(0);
+    syncSponsorSidebarRotation(0);
+    lastSyncedDesktopLayoutKey = "";
+    rerenderPreservingScroll();
+    syncDesktopLeftPaneWidthToBackend(true);
+  });
+}
+
+function bindSidebarSponsorRoot(sidebarSponsorRoot: HTMLElement): void {
+  const activeSidebars = getVisibleSidebarSponsors();
+  const shownIdSet = new Set(
+    (sidebarSponsorRoot.dataset.sponsorSidebarIds ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+  const shownItems = activeSidebars.filter((it) => shownIdSet.has(it.id));
+  if (shownItems.length > 0) {
+    trackSponsorImpressions(shownItems, "sidebar_card");
+  }
+  const isDualFixed = activeSidebars.length === 2 && getSponsorSidebarLayout() === "dual";
+  syncSponsorSidebarRotation(isDualFixed ? 0 : activeSidebars.length);
+  sidebarSponsorRoot.addEventListener("mouseenter", () => {
+    sponsorSidebarHoverPaused = true;
+  });
+  sidebarSponsorRoot.addEventListener("mouseleave", () => {
+    sponsorSidebarHoverPaused = false;
+  });
+  sidebarSponsorRoot.querySelectorAll<HTMLButtonElement>("[data-sponsor-sidebar-idx]").forEach((dot) => {
+    dot.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const nextIdx = Number(dot.dataset.sponsorSidebarIdx ?? 0);
+      if (Number.isFinite(nextIdx) && nextIdx !== sponsorSidebarIndex) {
+        sponsorSidebarIndex = nextIdx;
+        patchSidebarSponsorZoneInPlace();
+      }
+    });
+  });
+  sidebarSponsorRoot.querySelector<HTMLButtonElement>("[data-sponsor-sidebar-close]")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    dismissSponsorBannerTemporarily([...getActiveBannerSponsors(), ...getActiveSidebarSponsors()]);
+    syncSponsorBannerRotation(0);
+    syncSponsorSidebarRotation(0);
+    rerenderPreservingScroll();
+  });
+}
+
+function patchSidebarSponsorZoneInPlace(): void {
+  const existing = document.querySelector<HTMLElement>("[data-sponsor-sidebar-root]");
+  if (!existing) {
+    syncSponsorSidebarRotation(0);
+    return;
+  }
+  const html = renderDesktopSidebarSponsorZone().trim();
+  if (!html) {
+    existing.remove();
+    syncSponsorSidebarRotation(0);
+    return;
+  }
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html;
+  const nextEl = tpl.content.firstElementChild as HTMLElement | null;
+  if (!nextEl) return;
+  existing.replaceWith(nextEl);
+  bindSponsorClickTargets(nextEl);
+  bindSidebarSponsorRoot(nextEl);
+}
+
+function patchSponsorBannerStripInPlace(): void {
+  const existing = document.querySelector<HTMLElement>("[data-sponsor-banner-root]");
+  if (!existing) {
+    syncSponsorBannerRotation(0);
+    return;
+  }
+  const html = renderSponsorBannerStrip(currentBannerMode()).trim();
+  if (!html) {
+    existing.remove();
+    syncSponsorBannerRotation(0);
+    return;
+  }
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html;
+  const nextEl = tpl.content.firstElementChild as HTMLElement | null;
+  if (!nextEl) return;
+  existing.replaceWith(nextEl);
+  bindSponsorClickTargets(nextEl);
+  bindSponsorBannerRoot(nextEl);
+}
+
+function renderMobileMineSponsorZone(): string {
+  const items = getVisibleSidebarSponsors();
+  if (items.length === 0) return "";
+  const ids = items.map((it) => it.id).join(",");
+  const allBtn =
+    getActiveWelfareSponsors().length > 0
+      ? `<button class="sp-zone-all-btn" data-sponsor-open-wall="1" type="button">${tHtml("全部 ›")}</button>`
+      : `<span class="m-mine-sponsor-hint">${items.length > 1 ? tHtml("横向滑动 ({0})", items.length) : ""}</span>`;
+
+  return `
+    <div class="m-mine-sponsor-zone" data-sponsor-mine-root="1" data-sponsor-mine-ids="${escapeHtml(ids)}">
+      <div class="m-mine-sponsor-head">
+        <span class="sp-zone-label">${tHtml("赞助专区")} <span class="sp-zone-ad-tag">${tHtml("赞助")}</span></span>
+        ${allBtn}
+      </div>
+      <div class="m-mine-sponsor-rail">
+        ${items
+          .map(
+            (sp) =>
+              `<div class="m-mine-sponsor-item ${items.length === 1 ? "is-solo" : ""}">${renderSidebarSponsorCardHtml(sp, { compact: false, mobile: true })}</div>`
+          )
+          .join("")}
+      </div>
+    </div>
+  `;
 }
 
 function getMyWinsList(): LotteryWinItem[] {
@@ -4520,7 +5250,16 @@ async function refreshWelfareData(force = false, silent = true): Promise<void> {
   const seq = ++welfareRefreshSeq;
   welfareState.loading = true;
   const prevTopbar = hasTopbarWelfareEntry();
-  const prevSponsorsKey = `${getActiveWelfareSponsors().length}|${welfareState.sponsors?.entryText ?? ""}|${welfareState.sponsors?.entryBadge ?? ""}`;
+  const sigOf = (arr: SponsorItem[]) =>
+    arr
+      .map(
+        (i) =>
+          `${i.id}:${i.posterUrl || i.bannerUrl || ""}:${i.sidebarImageUrl || ""}:${i.mobileBannerUrl || ""}:${i.desktopBannerUrl || ""}:${i.durationSec || 0}`
+      )
+      .join(",");
+  const prevBannerSig = sigOf(getVisibleBannerSponsors());
+  const prevSidebarSig = sigOf(getVisibleSidebarSponsors());
+  const prevSponsorsKey = `${getActiveWelfareSponsors().length}|${prevBannerSig}|${prevSidebarSig}|${isSponsorBannerDismissible()}|${getSponsorSidebarLayout()}|${welfareState.sponsors?.carouselIntervalSec ?? 6}|${welfareState.sponsors?.carouselOrder ?? "weight"}|${welfareState.sponsors?.entryText ?? ""}|${welfareState.sponsors?.entryBadge ?? ""}`;
   const prevPoolCount = getActiveProxyPoolSponsors().length;
   const prevUnclaimed = getUnclaimedWinsCount();
   const task = (async () => {
@@ -4566,7 +5305,9 @@ async function refreshWelfareData(force = false, silent = true): Promise<void> {
       }
       welfareState.loaded = true;
       const nextTopbar = hasTopbarWelfareEntry();
-      const nextSponsorsKey = `${getActiveWelfareSponsors().length}|${welfareState.sponsors?.entryText ?? ""}|${welfareState.sponsors?.entryBadge ?? ""}`;
+      const nextBannerSig = sigOf(getVisibleBannerSponsors());
+      const nextSidebarSig = sigOf(getVisibleSidebarSponsors());
+      const nextSponsorsKey = `${getActiveWelfareSponsors().length}|${nextBannerSig}|${nextSidebarSig}|${isSponsorBannerDismissible()}|${getSponsorSidebarLayout()}|${welfareState.sponsors?.carouselIntervalSec ?? 6}|${welfareState.sponsors?.carouselOrder ?? "weight"}|${welfareState.sponsors?.entryText ?? ""}|${welfareState.sponsors?.entryBadge ?? ""}`;
       const nextPoolCount = getActiveProxyPoolSponsors().length;
       const nextUnclaimed = getUnclaimedWinsCount();
       if (
@@ -4580,7 +5321,13 @@ async function refreshWelfareData(force = false, silent = true): Promise<void> {
         modal.kind === "proxy-pool" ||
         modal.kind === "account"
       ) {
+        if (Boolean(prevBannerSig) !== Boolean(nextBannerSig)) {
+          lastSyncedDesktopLayoutKey = "";
+        }
         rerenderPreservingScroll();
+        if (Boolean(prevBannerSig) !== Boolean(nextBannerSig)) {
+          syncDesktopLeftPaneWidthToBackend(false);
+        }
       }
     } finally {
       if (seq === welfareRefreshSeq) {
@@ -4791,6 +5538,27 @@ function renderSponsorCardsHtml(
               </div>
             `
             : `<span class="modal-hint" style="margin:0">${escapeHtml(sp.couponNote || t("点击按钮前往第三方官网"))}</span>`;
+          const cardBannerUrl = (sp.posterUrl || sp.bannerUrl || "").trim();
+          if (cardBannerUrl) {
+            const posterCouponHtml = sp.couponCode
+              ? `<div class="welfare-sponsor-poster-foot">${couponHtml}</div>`
+              : "";
+            return `
+              <div class="welfare-sponsor-card is-poster-only ${sp.featured && !compact ? "is-featured" : ""}">
+                <div class="welfare-sponsor-poster-head">
+                  <span class="welfare-sponsor-poster-title">${escapeHtml(sp.name)}${sp.category ? ` · ${escapeHtml(sp.category)}` : ""}</span>
+                  <div class="welfare-sponsor-poster-tags">
+                    ${previewBadgeHtml}
+                    <span class="sp-zone-ad-tag">${tHtml("赞助")}</span>
+                  </div>
+                </div>
+                <button class="welfare-sponsor-poster-btn" data-sponsor-visit="${escapeHtml(sp.linkUrl)}" data-sponsor-id="${escapeHtml(sp.id)}" data-sponsor-slot="${slot}" data-sponsor-coupon="${escapeHtml(sp.couponCode || "")}" title="${escapeHtml(sp.name)}${sp.tagline ? ` · ${escapeHtml(sp.tagline)}` : ""}" type="button">
+                  <img src="${escapeHtml(cardBannerUrl)}" alt="${escapeHtml(sp.name)}" class="welfare-sponsor-poster-img" draggable="false" />
+                </button>
+                ${posterCouponHtml}
+              </div>
+            `;
+          }
           return `
             <div class="welfare-sponsor-card ${sp.featured && !compact ? "is-featured" : ""}">
               <div class="welfare-sponsor-top">
@@ -6198,6 +6966,7 @@ function renderDesktopMiddleColumn(state: ManagerSnapshot, provider: ProviderInf
       <div class="wx-list-scroll account-list">
         ${bodyHtml}
       </div>
+      ${renderDesktopSidebarSponsorZone()}
       <div id="wx-list-resizer" class="wx-col-resizer wx-list-resizer" title="${tHtml("拖拽缩放账号列表宽度（双击恢复默认，拖至最左收起）")}"></div>
     </section>
   `;
@@ -7926,6 +8695,10 @@ function bindChatMessageScrollTracking(): void {
       }
       msgEl.dataset.userScrolled = "1";
       const atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= 96;
+      if (atBottom) {
+        delete msgEl.dataset.userScrolled;
+        delete msgEl.dataset.userInteracted;
+      }
       chatScrollStates[key] = {
         scrollTop: msgEl.scrollTop,
         atBottom,
@@ -7958,7 +8731,22 @@ function bindChatMessageScrollTracking(): void {
   });
 
   document.querySelectorAll<HTMLVideoElement>(".group-messages video.group-media-video").forEach((video) => {
-    const onVideoMeta = () => reconcileChatScrollAfterMediaLoad(video);
+    const onVideoMeta = () => {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        const scale = Math.min(320 / video.videoWidth, 240 / video.videoHeight, 1);
+        const dim = {
+          width: Math.max(120, Math.round(video.videoWidth * scale)),
+          height: Math.max(80, Math.round(video.videoHeight * scale)),
+        };
+        const vk = video.dataset.videoKey;
+        if (vk) {
+          mediaVideoDimensions.set(vk, dim);
+        }
+        video.style.width = `${dim.width}px`;
+        video.style.height = `${dim.height}px`;
+      }
+      reconcileChatScrollAfterMediaLoad(video);
+    };
     if (video.readyState >= 1) {
       onVideoMeta();
     }
@@ -7970,6 +8758,9 @@ function saveChatMessageScrollPositions(): void {
   document.querySelectorAll<HTMLElement>(".group-messages[data-chat-scroll-key]").forEach((msgEl) => {
     const key = msgEl.dataset.chatScrollKey;
     if (!key || msgEl.clientHeight <= 0) return;
+    if (chatScrollStates[key]?.atBottom && msgEl.dataset.userInteracted !== "1") {
+      return;
+    }
     if (chatScrollStates[key] && msgEl.dataset.userScrolled !== "1") {
       return;
     }
@@ -9953,6 +10744,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       { id: "general", label: t("常规") },
       { id: "appearance", label: t("外观") },
       { id: "automation", label: t("智能与保活") },
+      { id: "broadcast" as const, label: t("一键群发") },
       { id: "notifications", label: t("消息提醒") },
       ...(!isMobile ? [{ id: "integrations" as const, label: t("扩展与通道") }] : []),
       { id: "network" as const, label: t("网络与诊断") },
@@ -10496,8 +11288,120 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </div>
           <input id="appearance-perf-mode" class="setting-checkbox" type="checkbox" ${appearanceConfig.performanceMode ? "checked" : ""} />
         </label>
+        ${isSponsorBannerDismissible() && (getActiveBannerSponsors().length > 0 || getActiveSidebarSponsors().length > 0 || isSponsorBannerPermanentlyHidden()) ? `
+        <label class="setting-row" style="padding:4px 0 0;" for="appearance-sponsor-banner-enabled">
+          <div>
+            <div class="appearance-title">${tHtml("显示赞助专区与横幅")}</div>
+            <div class="appearance-sub">${tHtml("关闭后永久隐藏首页横幅与左侧赞助专区，不影响顶部「赞助商」入口")}</div>
+          </div>
+          <input id="appearance-sponsor-banner-enabled" class="setting-checkbox" type="checkbox" ${!isSponsorBannerPermanentlyHidden() ? "checked" : ""} />
+        </label>
+        ` : ""}
       </div>
       <div class="modal-hint">${tHtml("本页外观与毛玻璃选项即时生效并自动保存在本地；其余分页设置请点击右下角「保存」。")}</div>
+    `;
+
+    const availableBroadcastChannels = BROADCAST_PROTOCOL_PROVIDERS.map((pid) => ({
+      providerId: pid,
+      label: getBrainProviderShortLabel(pid, state),
+      accounts: state.accounts.filter((a) => a.providerId === pid && a.authState === "authenticated"),
+    })).filter((item) => item.accounts.length > 0);
+    const totalBroadcastAccounts = availableBroadcastChannels.reduce((sum, item) => sum + item.accounts.length, 0);
+    const validBroadcastChannelValues = new Set<string>([
+      ...(availableBroadcastChannels.length >= 2 ? ["all"] : []),
+      ...availableBroadcastChannels.map((item) => item.providerId),
+    ]);
+    const effectiveBroadcastChannel = validBroadcastChannelValues.has(modal.broadcastChannel)
+      ? modal.broadcastChannel
+      : availableBroadcastChannels.length >= 2
+      ? "all"
+      : availableBroadcastChannels[0]?.providerId ?? "";
+    const broadcastTargets =
+      effectiveBroadcastChannel === "all"
+        ? availableBroadcastChannels.flatMap((item) => item.accounts)
+        : availableBroadcastChannels.find((item) => item.providerId === effectiveBroadcastChannel)?.accounts ?? [];
+    const broadcastSending = Boolean(modal.broadcastSending);
+    const broadcastProg = modal.broadcastProgress ?? null;
+    const broadcastPreviewNames = broadcastTargets
+      .slice(0, 6)
+      .map((a) => a.alias || a.uuid)
+      .join("、");
+    const broadcastPreviewSuffix =
+      broadcastTargets.length > 6 ? t(" 等 {0} 个", String(broadcastTargets.length)) : "";
+    const broadcastPromptIsDefault = (modal.broadcastPrompt.trim() || BROADCAST_DEFAULT_PROMPT) === BROADCAST_DEFAULT_PROMPT && modal.broadcastPrompt === BROADCAST_DEFAULT_PROMPT;
+    const broadcastTabHtml = `
+      <div class="appearance-section">
+        <div class="appearance-row-head">
+          <div>
+            <div class="appearance-title">${tHtml("一键群发消息")}</div>
+            <div class="appearance-sub">${tHtml("手动触发，同时向所选渠道下的所有已登录账号发送一条消息；未登录渠道自动隐藏。")}</div>
+          </div>
+        </div>
+        <label class="setting-row broadcast-channel-row" for="modal-broadcast-channel">
+          <span class="setting-label">${tHtml("发送渠道")}</span>
+          <select id="modal-broadcast-channel" class="modal-input setting-select" ${broadcastSending || availableBroadcastChannels.length === 0 ? "disabled" : ""}>
+            ${
+              availableBroadcastChannels.length === 0
+                ? `<option value="" disabled selected>${tHtml("暂无已登录渠道")}</option>`
+                : `${
+                    availableBroadcastChannels.length >= 2
+                      ? `<option value="all" ${effectiveBroadcastChannel === "all" ? "selected" : ""}>${tHtml("全部已登录渠道（共 {0} 个账号）", String(totalBroadcastAccounts))}</option>`
+                      : ""
+                  }${availableBroadcastChannels
+                    .map(
+                      (item) =>
+                        `<option value="${escapeHtml(item.providerId)}" ${effectiveBroadcastChannel === item.providerId ? "selected" : ""}>${escapeHtml(t("{0}（{1} 个已登录）", item.label, String(item.accounts.length)))}</option>`
+                    )
+                    .join("")}`
+            }
+          </select>
+        </label>
+        <div class="appearance-sub" style="margin-top:6px;">
+          ${
+            broadcastTargets.length > 0
+              ? `${tHtml("目标账号（{0}）：", String(broadcastTargets.length))}${escapeHtml(broadcastPreviewNames)}${escapeHtml(broadcastPreviewSuffix)}`
+              : tHtml("当前没有可发送的已登录协议渠道账号，请先完成对应渠道登录。")
+          }
+        </div>
+      </div>
+      <div class="appearance-section">
+        <div class="appearance-row-head">
+          <div>
+            <div class="appearance-title">${tHtml("发送内容")}</div>
+            <div class="appearance-sub">${tHtml("预置为「你好」，可直接修改；留空时仍默认发送「你好」。")}</div>
+          </div>
+          <button id="modal-broadcast-reset-btn" class="btn" type="button" ${broadcastSending || broadcastPromptIsDefault ? "disabled" : ""}>${tHtml("恢复默认")}</button>
+        </div>
+        <textarea id="modal-broadcast-prompt" class="modal-input" rows="3" style="width:100%;margin-top:8px;resize:vertical;" placeholder="${tHtml("留空默认发送：你好")}" ${broadcastSending ? "disabled" : ""}>${escapeHtml(modal.broadcastPrompt)}</textarea>
+        <div class="broadcast-send-actions">
+          <button id="modal-broadcast-send-btn" class="btn primary" type="button" ${broadcastSending || broadcastTargets.length === 0 ? "disabled" : ""}>
+            ${
+              broadcastSending && broadcastProg
+                ? tHtml("发送中 ({0}/{1})...", String(broadcastProg.done), String(broadcastProg.total))
+                : tHtml("一键发送（{0} 个账号）", String(broadcastTargets.length))
+            }
+          </button>
+        </div>
+        ${
+          broadcastProg
+            ? `
+              <div class="modal-hint" style="margin-top:10px;">
+                ${
+                  broadcastSending
+                    ? tHtml("正在派发：{0} / {1}（成功 {2}，失败 {3}）", String(broadcastProg.done), String(broadcastProg.total), String(broadcastProg.succeeded), String(broadcastProg.failed))
+                    : tHtml("已完成：成功 {0} 个，失败 {1} 个", String(broadcastProg.succeeded), String(broadcastProg.failed))
+                }
+              </div>
+              ${
+                broadcastProg.errors.length > 0
+                  ? `<div class="update-error-box" style="margin-top:6px;white-space:pre-wrap;">${escapeHtml(broadcastProg.errors.join("\n"))}</div>`
+                  : ""
+              }
+            `
+            : ""
+        }
+      </div>
+      <div class="modal-hint">${tHtml("发送渠道与提示词自动保存在本地；点击「一键发送」后后台并发执行各账号回复。")}</div>
     `;
 
     const tabBodyHtml =
@@ -10505,6 +11409,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         ? appearanceTabHtml
         : activeTab === "automation"
         ? automationTabHtml
+        : activeTab === "broadcast"
+        ? broadcastTabHtml
         : activeTab === "notifications"
         ? notificationsTabHtml
         : activeTab === "integrations" && !isMobile
@@ -11556,7 +12462,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         </div>
         <label class="modal-check-row">
           <input id="mcp-local-enabled" class="setting-checkbox" type="checkbox" ${bModal.localMcpEnabledDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
-          <span>${tHtml("开启本地 HTTP MCP 服务（仅监听 127.0.0.1，需开启桌面控制后调用）")}</span>
+          <span>${tHtml("开启本地 HTTP MCP 服务（仅监听 127.0.0.1，支持外部 Agent 识别在线账号并调用多平台/群聊/笔记，不暴露 Cookie）")}</span>
         </label>
         <div class="cu-grid-row">
           <div class="cu-field cu-field-sm">
@@ -12027,13 +12933,27 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const providerMap = new Map(state.providers.map((p) => [p.id, localizeProviderShortName(p)]));
     const isDesktop = !isMobilePlatform(platform);
     const activeTab = ppModal.sourceTab;
-    const testTargetProviderId = resolveProxyPoolTestProviderId(
-      ppModal.selectedAccounts,
-      provider.id,
-      activeTab === "sub",
-      state.providers
-    );
-    const testTargetShortName = providerMap.get(testTargetProviderId) ?? testTargetProviderId;
+    const testTargetProviderId =
+      ppModal.testTargetProviderId ??
+      resolveProxyPoolTestProviderId(
+        ppModal.selectedAccounts,
+        provider.id,
+        activeTab === "sub",
+        state.providers
+      );
+    const testTargetShortName =
+      testTargetProviderId === "generic"
+        ? t("通用(204)")
+        : (providerMap.get(testTargetProviderId) ?? testTargetProviderId);
+    const testTargetOptions = [
+      `<option value="generic" ${testTargetProviderId === "generic" ? "selected" : ""}>${tHtml("通用(204)")}</option>`,
+      ...state.providers
+        .filter((p) => p.id !== "external")
+        .map(
+          (p) =>
+            `<option value="${escapeHtml(p.id)}" ${testTargetProviderId === p.id ? "selected" : ""}>${escapeHtml(localizeProviderShortName(p))}</option>`
+        ),
+    ].join("");
     const manualCount = ppModal.proxiesDraft
       .split(/\r?\n/)
       .map((s) => s.trim())
@@ -12184,6 +13104,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   </div>
                   <div class="pool-source-actions">
                     ${renderProxyPoolIpSponsorControl(Boolean(ppModal.ipSponsorsOpen), busyPool)}
+                    <select id="pool-test-target-select" class="mini-select" title="${escapeHtml(t("选择测速目标平台"))}" ${busyPool ? "disabled" : ""}>${testTargetOptions}</select>
                     <button id="pool-test-btn" class="btn mini-test-btn" type="button" title="${escapeHtml(t("按「{0}」入口真实测速", testTargetShortName))}" ${busyPool ? "disabled" : ""}>${testing ? t("测速中...") : t("测速")}</button>
                   </div>
                 </div>
@@ -13182,8 +14103,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="media-preview-stage">${bodyHtml}</div>
           <div class="modal-footer">
             ${previewText ? `<button id="media-preview-copy-btn" class="btn" type="button">${tHtml("复制全文")}</button>` : ""}
-            ${mp.localPath ? `<button class="btn primary" data-media-save-cache="${escapeHtml(mp.localPath)}" data-media-save-name="${escapeHtml(mp.name)}" type="button">${tHtml("保存到下载")}</button>` : ""}
-            ${!mp.localPath && isSafeExternalHttpUrl(mp.url) ? `<a class="btn primary" href="${escapeHtml(mp.url)}" target="_blank" rel="noopener noreferrer">${tHtml("打开原链接")}</a>` : ""}
+            ${
+              mp.localPath
+                ? `<button class="btn primary" data-media-save-cache="${escapeHtml(mp.localPath)}" data-media-save-name="${escapeHtml(mp.name)}" type="button">${isMobilePlatform(snapshot?.platform) && (mp.mediaKind === "image" || mp.mediaKind === "video") ? tHtml("保存到相册") : tHtml("保存到下载")}</button>`
+                : isSafeExternalHttpUrl(mp.url) || mp.url.trim().toLowerCase().startsWith("data:")
+                  ? `<button class="btn primary" data-media-save-url="${escapeHtml(mp.url)}" data-media-save-name="${escapeHtml(mp.name)}" data-media-save-mime="${escapeHtml(mp.mimeType ?? "")}" type="button">${isMobilePlatform(snapshot?.platform) && (mp.mediaKind === "image" || mp.mediaKind === "video") ? tHtml("保存到相册") : tHtml("保存到下载")}</button>`
+                  : ""
+            }
+            ${!mp.localPath && isSafeExternalHttpUrl(mp.url) ? `<a class="btn" href="${escapeHtml(mp.url)}" target="_blank" rel="noopener noreferrer">${tHtml("打开原链接")}</a>` : ""}
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
           </div>
         </div>
@@ -13765,6 +14692,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       <input id="mobile-messages-search" class="mobile-search-input" type="search" placeholder="${tHtml("搜索对话、账号或群聊")}" value="${escapeHtml(mobileMessagesQuery)}" />
       ${mobileMessagesQuery ? `<button id="mobile-messages-search-clear" class="mini-link-btn" type="button">${tHtml("清空")}</button>` : ""}
     </div>
+    ${renderSponsorBannerStrip("mobile")}
     ${renderChatPlatformFilterBar(state, "mobile")}
     ${conflictsHtml}
     <div class="mobile-im-scroll">${bodyHtml}</div>
@@ -13974,6 +14902,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
       <input id="mobile-contact-search" class="mobile-search-input" type="search" placeholder="${tHtml("搜索账号或群聊")}" value="${escapeHtml(mobileContactQuery)}" />
       ${mobileContactQuery ? `<button id="mobile-contact-search-clear" class="mini-link-btn" type="button">${tHtml("清空")}</button>` : ""}
     </div>
+    ${renderSponsorBannerStrip("mobile")}
     ${conflictsHtml}
     <div class="mobile-im-scroll">
       <div class="qq-group-list">
@@ -14040,6 +14969,8 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             </button>
           `;
         })()}
+
+        ${renderMobileMineSponsorZone()}
 
         <div class="me-section-title">${tHtml("账号与协作")}</div>
         <div class="me-section">
@@ -14126,6 +15057,15 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
               <span class="me-cell-label">${tHtml("发起多账号群聊")}</span>
               <span class="me-cell-sub">${tHtml("多模型并行 / 评审 / A2A 接力")}</span>
             </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
+          <button class="me-cell" type="button" data-open-broadcast-settings>
+            <span class="me-cell-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4 20-7z"/></svg></span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("一键群发")}</span>
+              <span class="me-cell-sub">${tHtml("同时向指定渠道已登录账号发送消息")}</span>
+            </span>
+            <span class="me-cell-val">${state.accounts.filter((a) => BROADCAST_PROTOCOL_PROVIDERS.includes(a.providerId) && a.authState === "authenticated").length}</span>
             <span class="me-cell-arrow">›</span>
           </button>
           ${
@@ -14367,6 +15307,81 @@ function stripNoteActionBlocksForDisplay(text: string): string {
     .replace(/```\s*(?:note_action|note-action|noteaction)\b[^\n]*\r?\n[\s\S]*?```/gi, "")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+function extractDiehaoWorkflowSpecs(text: string): Array<{
+  name: string;
+  nodes: Array<{ kind: string; title?: string; prompt?: string; [k: string]: unknown }>;
+  edges?: Array<{ from: string; to: string; [k: string]: unknown }>;
+  rawJson: string;
+}> {
+  if (!text || !text.includes("diehao-workflow")) return [];
+  const results: Array<{
+    name: string;
+    nodes: Array<{ kind: string; title?: string; prompt?: string; [k: string]: unknown }>;
+    edges?: Array<{ from: string; to: string; [k: string]: unknown }>;
+    rawJson: string;
+  }> = [];
+  const re = /```\s*diehao-workflow\b[^\n]*\r?\n([\s\S]*?)```/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const raw = (m[1] ?? "").trim();
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw) as {
+        name?: unknown;
+        nodes?: unknown;
+        edges?: unknown;
+      };
+      if (Array.isArray(parsed.nodes) && parsed.nodes.length > 0) {
+        results.push({
+          name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : "AI 生成工作流",
+          nodes: parsed.nodes as Array<{ kind: string; title?: string; prompt?: string }>,
+          edges: Array.isArray(parsed.edges) ? (parsed.edges as Array<{ from: string; to: string }>) : undefined,
+          rawJson: raw,
+        });
+      }
+    } catch {
+      // ignore invalid JSON while streaming
+    }
+  }
+  return results;
+}
+
+function renderChatWorkflowActionsHtml(text: string): string {
+  if (snapshot && isMobilePlatform(snapshot.platform)) return "";
+  const specs = extractDiehaoWorkflowSpecs(text);
+  if (specs.length === 0) return "";
+  const kindLabel = (k: string): string => {
+    switch (k) {
+      case "text": return t("文本");
+      case "asset": return t("参考图");
+      case "ai_write": return t("AI 写作");
+      case "ai_image": return t("AI 出图");
+      case "pick_image": return t("选图");
+      case "ai_video": return t("AI 视频");
+      case "export": return t("导出");
+      default: return k;
+    }
+  };
+  return specs
+    .map((spec) => {
+      const chain = spec.nodes
+        .map((n) => escapeHtml(n.title?.trim() || kindLabel(String(n.kind || ""))))
+        .join(" → ");
+      const encoded = escapeHtml(spec.rawJson);
+      return `
+        <div class="direct-approval-card" style="margin-top:8px;">
+          <div class="direct-approval-title">✨ ${tHtml("创意工作台工作流提案")} · ${escapeHtml(spec.name)}</div>
+          <div class="direct-approval-summary">${chain}</div>
+          <div class="direct-approval-actions">
+            <button class="btn mini-test-btn" data-apply-workflow-spec="${encoded}" data-apply-workflow-run="0" type="button">${tHtml("生成到工作台")}</button>
+            <button class="btn mini-test-btn primary" data-apply-workflow-spec="${encoded}" data-apply-workflow-run="1" type="button">${tHtml("生成并运行")}</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
 }
 
 function renderAiNoteActionsHtml(
@@ -14635,7 +15650,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                 : "";
               if (msg.role === "user") {
                 const userMedia = msg.media ?? [];
-                const userMediaHtml = userMedia.length > 0 ? renderMessageMediaHtml(userMedia) : "";
+                const userMediaHtml = userMedia.length > 0 ? renderMessageMediaHtml(userMedia, { providerId: cfg.providerId, accountUuid: cfg.uuid }) : "";
                 return `
                   ${timeDividerHtml}
                   <div class="group-msg user" data-msg-id="${escapeHtml(msg.id)}">
@@ -14663,7 +15678,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                           ? `<span class="group-status-pill err">${tHtml("发送失败")}</span>`
                           : "";
               const mediaItems = msg.media ?? [];
-              const mediaHtml = renderMessageMediaHtml(mediaItems);
+              const mediaHtml = renderMessageMediaHtml(mediaItems, { providerId: cfg.providerId, accountUuid: cfg.uuid });
               const hasNoteActions = (msg.noteActions?.length ?? 0) > 0;
               const displayDirectContent = hasNoteActions
                 ? stripNoteActionBlocksForDisplay(msg.content)
@@ -14710,11 +15725,12 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                       </div>
                     </div>`
                   : "";
-              const cancelBtnHtml =
-                msg.status === "sending" || msg.status === "streaming" || msg.status === "queued"
-                  ? `<button class="mini-link-btn" data-direct-cancel-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("停止")}</button>`
-                  : "";
-              const copyBtnHtml = msg.content.trim()
+              const isInFlight =
+                msg.status === "sending" || msg.status === "streaming" || msg.status === "queued";
+              const cancelBtnHtml = isInFlight
+                ? `<button class="mini-link-btn" data-direct-cancel-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("停止")}</button>`
+                : "";
+              const copyBtnHtml = !isInFlight && msg.content.trim()
                 ? `<button class="mini-link-btn" data-copy-direct-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button><button class="mini-link-btn" data-save-note-direct-id="${escapeHtml(msg.id)}" type="button">${tHtml("存笔记")}</button>`
                 : "";
               const metaParts = [
@@ -14734,6 +15750,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                       ${bodyContent}
                       ${approvalHtml}
                       ${noteActionsHtml}
+                      ${renderChatWorkflowActionsHtml(msg.content)}
                       ${errHtml}
                     </div>
                     ${copyBtnHtml ? `<div class="chat-msg-actions assistant">${copyBtnHtml}</div>` : ""}
@@ -14861,6 +15878,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           <button id="direct-attach-btn" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
           <button id="direct-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("管理 / 插入 Prompt 模板（输入 / 也可呼出）")}">${ICON_TEMPLATE}</button>
           <button id="direct-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>
+          ${!isMobile ? `<button class="btn direct-attach-btn" data-insert-workflow-prompt="direct" type="button" title="${tHtml("让当前 AI 生成可导入创意工作台的工作流")}">✨</button>` : ""}
           <div class="composer-input-box">
             ${attachTrayHtml}
             <textarea
@@ -16733,7 +17751,7 @@ function renderGroupMessagesHtml(
               : "";
 
             const mediaItems = msg.media ?? [];
-            const mediaHtml = renderMessageMediaHtml(mediaItems);
+            const mediaHtml = renderMessageMediaHtml(mediaItems, senderKey ? { providerId: senderKey.providerId, accountUuid: senderKey.uuid } : undefined);
 
             const hasNoteActions = (msg.noteActions?.length ?? 0) > 0;
             const displayGroupContent = hasNoteActions
@@ -16857,6 +17875,7 @@ function renderGroupMessagesHtml(
                   <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
                     ${bodyContent}
                     ${noteActionsHtml}
+                    ${renderChatWorkflowActionsHtml(msg.content)}
                     ${groupApprovalCard}
                     ${authCard}
                     ${canContinueCommander || canSummarizeAgain ? `<div class="group-error-ops">
@@ -16873,9 +17892,10 @@ function renderGroupMessagesHtml(
 }
 
 function renderGroupRightStage(state: ManagerSnapshot): string {
-  const activeGroup = state.activeGroupId
-    ? state.groupChats.find((g) => g.id === state.activeGroupId)
-    : undefined;
+  const activeGroup =
+    (state.activeGroupId
+      ? state.groupChats.find((g) => g.id === state.activeGroupId)
+      : undefined) ?? state.groupChats[0];
 
   if (!activeGroup) {
     return `
@@ -17383,6 +18403,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
             <button id="group-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("Prompt 快捷指令模板（输入 / 呼出）")}">${ICON_TEMPLATE}</button>
             <button id="group-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>
+            ${!isMobilePlatform(state.platform) ? `<button class="btn direct-attach-btn" data-insert-workflow-prompt="group" type="button" title="${tHtml("让群内 AI 生成可导入创意工作台的工作流")}">✨</button>` : ""}
             <div class="composer-input-box">
               ${
                 activeQuoteMsg
@@ -17411,6 +18432,19 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  if (imeComposing) {
+    const ae = document.activeElement;
+    const isEditing =
+      ae instanceof HTMLInputElement ||
+      ae instanceof HTMLTextAreaElement ||
+      (ae instanceof HTMLElement && ae.isContentEditable);
+    if (isEditing) {
+      pendingRenderAfterComposition = true;
+      return;
+    }
+    imeComposing = false;
+    pendingRenderAfterComposition = false;
+  }
   document.documentElement.dataset.platform = snapshot.platform;
   const sameModal = modal.kind !== "none" && modal.kind === lastRenderedModalKind;
   saveScrollPosition(sameModal);
@@ -17422,6 +18456,7 @@ function render(): void {
     "modal-timezone-input",
     "modal-shortcut-input",
     "modal-diag-summary-input",
+    "modal-broadcast-prompt",
     "modal-max-warm-input",
     "modal-idle-reclaim-input",
     "modal-sync-interval-input",
@@ -17540,6 +18575,15 @@ function render(): void {
     !mobileGroupListOpen &&
     Boolean(snapshot.activeGroupId && snapshot.groupChats.some((g) => g.id === snapshot!.activeGroupId));
 
+  const preservedVideos = new Map<string, HTMLVideoElement[]>();
+  root.querySelectorAll<HTMLVideoElement>("video.group-media-video[data-video-key]").forEach((v) => {
+    const vk = v.dataset.videoKey;
+    if (!vk || !v.getAttribute("src")) return;
+    const queue = preservedVideos.get(vk);
+    if (queue) queue.push(v);
+    else preservedVideos.set(vk, [v]);
+  });
+
   if (isMobile) {
     syncDesktopNoticeAutoDismiss(snapshot);
     if (showMobileGroupStage) {
@@ -17612,6 +18656,7 @@ function render(): void {
         </div>
         <div class="wx-top-edge-drag" data-wx-drag="1" aria-hidden="true"></div>
         ${renderDesktopTopCapsuleBar(snapshot)}
+        ${renderSponsorBannerStrip("desktop")}
         <div class="wx-workspace-body">
           ${splitLeftVisible ? renderDesktopLeftRail(snapshot) : ""}
           ${
@@ -17746,6 +18791,18 @@ function render(): void {
         onSelect: (el) => el.click(),
       }
     );
+  }
+  if (preservedVideos.size > 0) {
+    root.querySelectorAll<HTMLVideoElement>("video.group-media-video[data-video-key]").forEach((newVideo) => {
+      const vk = newVideo.dataset.videoKey;
+      if (!vk) return;
+      const queue = preservedVideos.get(vk);
+      const oldVideo = queue?.shift();
+      if (!oldVideo) return;
+      if (newVideo.style.width) oldVideo.style.width = newVideo.style.width;
+      if (newVideo.style.height) oldVideo.style.height = newVideo.style.height;
+      newVideo.replaceWith(oldVideo);
+    });
   }
   hydrateCachedMediaElements();
   if (accountInputSelection) {
@@ -18056,6 +19113,36 @@ function bindGroupMessageRegionEvents(
         showInlineNotice(t("已保存：{0}", savedPath));
       } catch (err) {
         showInlineNotice(String(err));
+      }
+    });
+  });
+
+  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-media-save-url]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (btn.disabled) return;
+      const url = btn.dataset.mediaSaveUrl;
+      if (!url) return;
+      const suggestedName = btn.dataset.mediaSaveName || null;
+      const mimeType = btn.dataset.mediaSaveMime || null;
+      const providerId = btn.dataset.mediaSaveProvider || null;
+      const accountUuid = btn.dataset.mediaSaveAccount || null;
+      btn.disabled = true;
+      const prevText = btn.textContent;
+      btn.textContent = t("保存中…");
+      try {
+        const savedPath = await invoke<string>("save_media_url_to_downloads", {
+          url,
+          suggestedName,
+          mimeType,
+          providerId,
+          accountUuid,
+        });
+        showInlineNotice(t("已保存：{0}", savedPath));
+      } catch (err) {
+        showInlineNotice(String(err));
+      } finally {
+        btn.disabled = false;
+        if (prevText !== null) btn.textContent = prevText;
       }
     });
   });
@@ -18868,6 +19955,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         syncDesktopOverlayActive();
       }
       setChatPlatformFilter(next);
+      if (isDesktop && targetSwitch?.kind === "group") {
+        viewMode = "groups";
+        cueStageError = "";
+        if (snapshot) {
+          snapshot = { ...snapshot, activeGroupId: targetSwitch.groupId, activeAccount: null };
+        }
+      }
       scrollOffsets["desktop:chats"] = 0;
       scrollOffsets["mobile:messages"] = 0;
       render();
@@ -18876,8 +19970,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         lastSyncedDesktopLayoutKey = "";
         syncDesktopLeftPaneWidthToBackend(true);
         if (targetSwitch?.kind === "group") {
-          viewMode = "groups";
-          cueStageError = "";
           void callCommand("select_group_chat", { groupId: targetSwitch.groupId }, null);
         } else if (targetSwitch?.kind === "account") {
           viewMode = "provider";
@@ -19700,36 +20792,29 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void openWelfareModal("wins", true);
   });
 
-  document.querySelectorAll<HTMLButtonElement>("[data-sponsor-copy]").forEach((btn) => {
-    btn.addEventListener("click", (ev) => {
-      const target = ev.currentTarget as HTMLButtonElement;
-      const code = target.dataset.sponsorCopy ?? "";
-      const spId = target.dataset.sponsorId ?? "";
-      if (spId) trackFeature(`sp.cpy.${spId}`);
-      void copyTextWithFlash(code, target, t("已复制"));
-    });
-  });
+  bindSponsorClickTargets(document);
 
-  document.querySelectorAll<HTMLButtonElement>("[data-sponsor-visit]").forEach((btn) => {
-    btn.addEventListener("click", async (ev) => {
-      const target = ev.currentTarget as HTMLButtonElement;
-      const url = target.dataset.sponsorVisit ?? "";
-      const spId = target.dataset.sponsorId ?? "";
-      const slot = target.dataset.sponsorSlot === "proxy_pool" ? "proxy_pool" : "welfare";
-      const coupon = target.dataset.sponsorCoupon ?? "";
-      if (!url) return;
-      if (spId) trackFeature(slot === "proxy_pool" ? `sp.pp.clk.${spId}` : `sp.clk.${spId}`);
-      if (coupon) {
-        void copyTextWithFlash(coupon, target, t("已复制码"));
-      }
-      await invoke("open_external_url", { url }).catch((err) => {
-        if (snapshot) {
-          snapshot.notice = t("打开链接失败：{0}", String(err));
-          rerenderPreservingScroll();
-        }
-      });
-    });
-  });
+  const bannerRoot = document.querySelector<HTMLElement>("[data-sponsor-banner-root]");
+  if (bannerRoot) {
+    bindSponsorBannerRoot(bannerRoot);
+  } else {
+    syncSponsorBannerRotation(0);
+  }
+
+  const sidebarSponsorRoot = document.querySelector<HTMLElement>("[data-sponsor-sidebar-root]");
+  if (sidebarSponsorRoot) {
+    bindSidebarSponsorRoot(sidebarSponsorRoot);
+  } else {
+    syncSponsorSidebarRotation(0);
+  }
+
+  const mineSponsorRoot = document.querySelector<HTMLElement>("[data-sponsor-mine-root]");
+  if (mineSponsorRoot) {
+    const activeSidebars = getVisibleSidebarSponsors();
+    if (activeSidebars.length > 0) {
+      trackSponsorImpressions(activeSidebars, "sidebar_card");
+    }
+  }
 
   if (modal.kind === "sponsors") {
     document.querySelectorAll<HTMLButtonElement>("[data-sponsors-cat]").forEach((btn) => {
@@ -20223,18 +21308,36 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (modal.kind !== "none") return;
       const gid = row.dataset.selectGroupId;
       if (!gid) return;
+      const wasGroupsView = viewMode === "groups";
+      const wasChatsTab = desktopTab === "chats";
+      const prevActiveGroupId = state.activeGroupId;
+      const hadActiveAccount = Boolean(state.activeAccount);
       clearUnreadForTarget(unreadKeyForGroup(gid));
       touchChatActivity(`group:${gid}`);
+      viewMode = "groups";
       if (isMobilePlatform(state.platform)) {
-        viewMode = "groups";
         mobileQuickMenuOpen = false;
+        mobileGroupListOpen = false;
+      } else {
+        changeDesktopTab("chats");
+        desktopQuickMenuOpen = false;
+        if (desktopSplitViewMode === "right") {
+          desktopSplitViewMode = "both";
+          saveDesktopSplitSocialState();
+        }
+        syncDesktopOverlayActive();
+        cueStageError = "";
       }
-      mobileGroupListOpen = false;
-      if (gid === state.activeGroupId) {
+      if (wasGroupsView && wasChatsTab && !hadActiveAccount && gid === prevActiveGroupId) {
         render();
         return;
       }
+      if (snapshot) {
+        snapshot = { ...snapshot, activeGroupId: gid, activeAccount: null };
+      }
       forceChatScrollBottomKeys.add(`group:${gid}`);
+      render();
+      restoreScrollPosition();
       await callCommand("select_group_chat", { groupId: gid });
     });
   });
@@ -20433,6 +21536,36 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         showInlineNotice(t("已保存：{0}", savedPath));
       } catch (err) {
         showInlineNotice(String(err));
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-media-save-url]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (btn.disabled) return;
+      const url = btn.dataset.mediaSaveUrl;
+      if (!url) return;
+      const suggestedName = btn.dataset.mediaSaveName || null;
+      const mimeType = btn.dataset.mediaSaveMime || null;
+      const providerId = btn.dataset.mediaSaveProvider || null;
+      const accountUuid = btn.dataset.mediaSaveAccount || null;
+      btn.disabled = true;
+      const prevText = btn.textContent;
+      btn.textContent = t("保存中…");
+      try {
+        const savedPath = await invoke<string>("save_media_url_to_downloads", {
+          url,
+          suggestedName,
+          mimeType,
+          providerId,
+          accountUuid,
+        });
+        showInlineNotice(t("已保存：{0}", savedPath));
+      } catch (err) {
+        showInlineNotice(String(err));
+      } finally {
+        btn.disabled = false;
+        if (prevText !== null) btn.textContent = prevText;
       }
     });
   });
@@ -20906,11 +22039,54 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         break;
       }
       if (file.size > maxSize) {
-        onError(
-          isMobilePlatform(state.platform)
-            ? t("文件「{0}」超过 {1} 限制", file.name, "50MB")
-            : t("文件「{0}」超过 50MB，请点击「+」选择以本地路径附加", file.name)
-        );
+        if (!isMobilePlatform(state.platform) && file.size <= 500 * 1024 * 1024) {
+          try {
+            showInlineNotice(t("正在暂存大文件「{0}」…", file.name));
+            const uploadId = `drop-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+            const chunkSize = 4 * 1024 * 1024;
+            const inferredMime = (file.type || "").trim() || inferImageMimeFromName(file.name) || "application/octet-stream";
+            let staged: PickedLocalAttachment | null = null;
+            for (let offset = 0; offset < file.size; offset += chunkSize) {
+              const end = Math.min(file.size, offset + chunkSize);
+              const ab = await file.slice(offset, end).arrayBuffer();
+              const bytes = new Uint8Array(ab);
+              let binary = "";
+              for (let i = 0; i < bytes.length; i += 0x8000) {
+                binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+              }
+              const chunkBase64 = btoa(binary);
+              const isLast = end >= file.size;
+              staged = await invoke<PickedLocalAttachment | null>("stage_dropped_attachment_chunk", {
+                uploadId,
+                fileName: file.name || `video-${Date.now()}.bin`,
+                mimeType: inferredMime,
+                chunkBase64,
+                append: offset > 0,
+                isLast,
+              });
+            }
+            if (staged) {
+              current.push({
+                name: staged.name,
+                mimeType: staged.mimeType,
+                size: staged.size,
+                isBinary: true,
+                localPath: staged.localPath,
+              });
+              showInlineNotice(t("已附加本地文件：{0}", staged.name));
+            }
+          } catch (err) {
+            const msg = t("附加文件「{0}」失败：{1}", file.name, String(err));
+            onError(msg);
+            showInlineNotice(msg);
+          }
+          continue;
+        }
+        const msg = isMobilePlatform(state.platform)
+          ? t("文件「{0}」超过 {1} 限制", file.name, "50MB")
+          : t("文件「{0}」超过 500MB 上限", file.name);
+        onError(msg);
+        showInlineNotice(msg);
         continue;
       }
       const rawMime = (file.type || "").trim();
@@ -21717,8 +22893,28 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       translationTargetLang: state.settings.translationTargetLang || "zh-CN",
       translationSecondaryLang: state.settings.translationSecondaryLang || "en",
       translationMuseUuids: [...(state.settings.translationMuseUuids ?? [])],
+      broadcastChannel: (() => {
+        try {
+          return localStorage.getItem(BROADCAST_CHANNEL_STORAGE_KEY) ?? "";
+        } catch {
+          return "";
+        }
+      })(),
+      broadcastPrompt: (() => {
+        try {
+          const saved = localStorage.getItem(BROADCAST_PROMPT_STORAGE_KEY);
+          return saved !== null ? saved : BROADCAST_DEFAULT_PROMPT;
+        } catch {
+          return BROADCAST_DEFAULT_PROMPT;
+        }
+      })(),
+      broadcastSending: false,
+      broadcastProgress: null,
     };
     await setModal(openingModal);
+    requestAnimationFrame(() => {
+      document.querySelector<HTMLElement>(`.settings-tabs [data-settings-tab="${initialTab}"]`)?.scrollIntoView({ block: "nearest", inline: "center" });
+    });
     if (!isMobilePlatform(state.platform)) {
       invoke<BrowserBridgeStatus>("get_browser_bridge_status")
         .then((st) => {
@@ -21746,6 +22942,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLElement>("[data-open-im-settings]").forEach((btn) => {
     btn.addEventListener("click", () => {
       void openSettingsModal("integrations");
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-open-broadcast-settings]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      void openSettingsModal("broadcast");
     });
   });
 
@@ -23762,6 +24963,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       rerenderPreservingScroll();
     });
 
+    document.querySelector<HTMLSelectElement>("#pool-test-target-select")?.addEventListener("change", (ev) => {
+      if (modal.kind !== "proxy-pool") return;
+      modal.testTargetProviderId = (ev.currentTarget as HTMLSelectElement).value || "generic";
+    });
+
     document.querySelector("#pool-test-btn")?.addEventListener("click", async () => {
       const cur = modal;
       if (cur.kind !== "proxy-pool" || cur.testing || cur.subFetching) return;
@@ -23783,12 +24989,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           return;
         }
       }
-      const targetProviderId = resolveProxyPoolTestProviderId(
-        cur.selectedAccounts,
-        provider.id,
-        targetTab === "sub",
-        state.providers
-      );
+      const targetProviderId =
+        cur.testTargetProviderId ??
+        resolveProxyPoolTestProviderId(
+          cur.selectedAccounts,
+          provider.id,
+          targetTab === "sub",
+          state.providers
+        );
       cur.testing = true;
       cur.error = undefined;
       if (targetTab === "sub") {
@@ -25682,6 +26890,82 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector<HTMLInputElement>("#modal-auto-approve-checkbox")?.addEventListener("change", (ev) => {
     if (modal.kind === "settings") {
       modal.autoApprove = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+  document.querySelector<HTMLSelectElement>("#modal-broadcast-channel")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "settings") return;
+    const val = (ev.currentTarget as HTMLSelectElement).value;
+    modal.broadcastChannel = val;
+    modal.broadcastProgress = null;
+    try {
+      localStorage.setItem(BROADCAST_CHANNEL_STORAGE_KEY, val);
+    } catch {}
+    render();
+  });
+  document.querySelector<HTMLTextAreaElement>("#modal-broadcast-prompt")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "settings") return;
+    const val = (ev.currentTarget as HTMLTextAreaElement).value;
+    modal.broadcastPrompt = val;
+    try {
+      localStorage.setItem(BROADCAST_PROMPT_STORAGE_KEY, val);
+    } catch {}
+  });
+  document.querySelector<HTMLButtonElement>("#modal-broadcast-reset-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings" || modal.broadcastSending) return;
+    modal.broadcastPrompt = BROADCAST_DEFAULT_PROMPT;
+    try {
+      localStorage.setItem(BROADCAST_PROMPT_STORAGE_KEY, BROADCAST_DEFAULT_PROMPT);
+    } catch {}
+    render();
+  });
+  document.querySelector<HTMLButtonElement>("#modal-broadcast-send-btn")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (currentModal.kind !== "settings" || currentModal.broadcastSending || !snapshot) return;
+    const available = BROADCAST_PROTOCOL_PROVIDERS.map((pid) => ({
+      providerId: pid,
+      accounts: snapshot!.accounts.filter((a) => a.providerId === pid && a.authState === "authenticated"),
+    })).filter((item) => item.accounts.length > 0);
+    if (available.length === 0) return;
+    const validVals = new Set<string>([
+      ...(available.length >= 2 ? ["all"] : []),
+      ...available.map((item) => item.providerId),
+    ]);
+    const channel = validVals.has(currentModal.broadcastChannel)
+      ? currentModal.broadcastChannel
+      : available.length >= 2
+      ? "all"
+      : available[0].providerId;
+    const targets =
+      channel === "all"
+        ? available.flatMap((item) => item.accounts)
+        : available.find((item) => item.providerId === channel)?.accounts ?? [];
+    if (targets.length === 0) return;
+    const content = currentModal.broadcastPrompt.trim() || BROADCAST_DEFAULT_PROMPT;
+    const progress = { total: targets.length, done: 0, succeeded: 0, failed: 0, errors: [] as string[] };
+    currentModal.broadcastSending = true;
+    currentModal.broadcastProgress = progress;
+    render();
+    try {
+      for (const acc of targets) {
+        try {
+          const nextSnap = await invoke<ManagerSnapshot>("send_direct_message", {
+            providerId: acc.providerId,
+            uuid: acc.uuid,
+            content,
+          });
+          snapshot = nextSnap;
+          progress.succeeded += 1;
+        } catch (err) {
+          progress.failed += 1;
+          progress.errors.push(`${acc.alias || acc.uuid}: ${String(err)}`);
+        } finally {
+          progress.done += 1;
+          if (modal === currentModal) render();
+        }
+      }
+    } finally {
+      currentModal.broadcastSending = false;
+      if (modal === currentModal) render();
     }
   });
   document.querySelector<HTMLSelectElement>("#modal-translation-engine")?.addEventListener("change", (ev) => {
@@ -28902,6 +30186,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector<HTMLInputElement>("#appearance-perf-mode")?.addEventListener("change", (ev) => {
     updateAppearanceConfig({ performanceMode: Boolean((ev.currentTarget as HTMLInputElement).checked) }, false);
   });
+  document.querySelector<HTMLInputElement>("#appearance-sponsor-banner-enabled")?.addEventListener("change", (ev) => {
+    setSponsorBannerPermanentlyHidden(!Boolean((ev.currentTarget as HTMLInputElement).checked));
+  });
 
   document.querySelectorAll<HTMLElement>("[data-open-external]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -29678,6 +30965,54 @@ async function bootstrap(): Promise<void> {
       void loadHistory(historyButton);
       return;
     }
+    const insertWfBtn = target?.closest<HTMLButtonElement>("button[data-insert-workflow-prompt]");
+    if (insertWfBtn) {
+      const mode = insertWfBtn.dataset.insertWorkflowPrompt;
+      const inputEl = document.querySelector<HTMLTextAreaElement>(
+        mode === "group" ? "#group-chat-input" : "#cue-direct-input"
+      );
+      if (inputEl) {
+        const tpl = [
+          "请帮我设计一个叠号创意工作台工作流，并用以下格式输出 JSON：",
+          "```diehao-workflow",
+          '{"name":"工作流名称","nodes":[{"key":"n1","kind":"text","title":"脚本","prompt":"..."},{"key":"n2","kind":"ai_image","title":"出图","prompt":"...","candidate_count":2,"aspect_ratio":"9:16"},{"key":"n3","kind":"ai_video","title":"图生视频","prompt":"...","duration_secs":10,"aspect_ratio":"9:16"},{"key":"n4","kind":"export","title":"导出"}],"edges":[{"from":"n1","to":"n2"},{"from":"n2","to":"n3"},{"from":"n3","to":"n4"}]}',
+          "```",
+          "我的需求是：",
+        ].join("\n");
+        inputEl.value = inputEl.value.trim() ? `${inputEl.value.trim()}\n\n${tpl}` : tpl;
+        inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+        inputEl.focus();
+      }
+      return;
+    }
+    const wfBtn = target?.closest<HTMLButtonElement>("button[data-apply-workflow-spec]");
+    if (wfBtn && !wfBtn.disabled) {
+      const rawSpec = wfBtn.dataset.applyWorkflowSpec ?? "";
+      const autoRun = wfBtn.dataset.applyWorkflowRun === "1";
+      void (async () => {
+        try {
+          const spec = JSON.parse(rawSpec) as Record<string, unknown>;
+          wfBtn.disabled = true;
+          const prev = wfBtn.textContent;
+          wfBtn.textContent = autoRun ? t("创建并运行中…") : t("创建中…");
+          const res = await invoke<{ ok?: boolean; name?: string; run_id?: string | null }>(
+            "apply_studio_workflow_from_chat",
+            { spec, autoRun }
+          );
+          showInlineNotice(
+            autoRun && res.run_id
+              ? t("已生成并启动工作流「{0}」，可在创作工作台查看进度", res.name || "")
+              : t("已生成工作流「{0}」到创作工作台", res.name || "")
+          );
+          if (prev !== null) wfBtn.textContent = prev;
+        } catch (err) {
+          showInlineNotice(String(err));
+        } finally {
+          wfBtn.disabled = false;
+        }
+      })();
+      return;
+    }
     const anchor = target?.closest<HTMLAnchorElement>("a.md-link[href], a.group-media-file[href], a.group-media-img-link[href], .group-media-doc-ops a[href], .modal-footer a.btn[href]");
     if (!anchor) return;
     const href = anchor.getAttribute("href") ?? "";
@@ -29916,6 +31251,19 @@ async function bootstrap(): Promise<void> {
   }
   render();
   (window as unknown as { __maamAppMounted?: boolean }).__maamAppMounted = true;
+  if (!isMobilePlatform(snapshot.platform)) {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const shell =
+          document.querySelector<HTMLElement>(".desktop-shell") ??
+          document.getElementById("app");
+        const rect = shell?.getBoundingClientRect();
+        if (rect && rect.width > 100 && rect.height > 100) {
+          void invoke<void>("mark_manager_ui_painted").catch(() => {});
+        }
+      });
+    });
+  }
   syncDesktopLeftPaneWidthToBackend(true);
   scheduleDesktopLayoutSyncAfterZoom();
   void (async () => {
@@ -30045,22 +31393,59 @@ async function bootstrap(): Promise<void> {
     },
     true
   );
+  document.addEventListener("pointerdown", () => {
+    if (activeQuotaHoverKey || pendingQuotaHoverKey) {
+      hideQuotaHoverPopover();
+    }
+  });
   document.addEventListener("mouseover", (ev) => {
     if (!snapshot || isMobilePlatform(snapshot.platform)) return;
-    const strip = (ev.target as HTMLElement | null)?.closest<HTMLElement>(
-      "[data-quota-hover-provider][data-quota-hover-uuid]"
+    const row = (ev.target as HTMLElement | null)?.closest<HTMLElement>(
+      ".wx-chat-row, .wx-contact-row"
     );
-    if (!strip) return;
-    showQuotaHoverPopover(strip);
+    const strip =
+      row?.querySelector<HTMLElement>(
+        "[data-quota-hover-provider][data-quota-hover-uuid]"
+      ) ?? null;
+    if (!row || !strip) return;
+    const providerId = strip.dataset.quotaHoverProvider ?? "";
+    const uuid = strip.dataset.quotaHoverUuid ?? "";
+    if (!providerId || !uuid) return;
+    const key = `${providerId}:${uuid}`;
+    if (activeQuotaHoverKey === key || pendingQuotaHoverKey === key) return;
+    hideQuotaHoverPopover();
+    pendingQuotaHoverKey = key;
+    quotaHoverShowTimer = window.setTimeout(() => {
+      quotaHoverShowTimer = null;
+      if (pendingQuotaHoverKey !== key) return;
+      const freshStrip = Array.from(
+        document.querySelectorAll<HTMLElement>(
+          "[data-quota-hover-provider][data-quota-hover-uuid]"
+        )
+      ).find(
+        (el) =>
+          el.dataset.quotaHoverProvider === providerId &&
+          el.dataset.quotaHoverUuid === uuid
+      );
+      if (freshStrip) {
+        pendingQuotaHoverKey = "";
+        showQuotaHoverPopover(freshStrip);
+      } else if (row.isConnected) {
+        pendingQuotaHoverKey = "";
+        showQuotaHoverPopover(strip);
+      } else {
+        pendingQuotaHoverKey = "";
+      }
+    }, QUOTA_HOVER_DELAY_MS);
   });
   document.addEventListener("mouseout", (ev) => {
-    if (!activeQuotaHoverKey) return;
-    const strip = (ev.target as HTMLElement | null)?.closest<HTMLElement>(
-      "[data-quota-hover-provider][data-quota-hover-uuid]"
+    if (!activeQuotaHoverKey && !pendingQuotaHoverKey) return;
+    const row = (ev.target as HTMLElement | null)?.closest<HTMLElement>(
+      ".wx-chat-row, .wx-contact-row"
     );
-    if (!strip || !strip.isConnected) return;
+    if (!row) return;
     const rel = ev.relatedTarget as HTMLElement | null;
-    if (rel && strip.contains(rel)) return;
+    if (rel && row.contains(rel)) return;
     hideQuotaHoverPopover();
   });
 

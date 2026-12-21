@@ -271,10 +271,12 @@ jobs:
                   'getByName("release") {\n            isMinifyEnabled = true\n            isShrinkResources = true',
                   1,
               )
-          if "useLegacyPackaging = true" not in txt:
+          if "useLegacyPackaging" in txt:
+              txt = re.sub(r"useLegacyPackaging\s*=\s*true", "useLegacyPackaging = false", txt)
+          else:
               txt = txt.replace(
                   "    compileOptions {",
-                  "    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }\n    compileOptions {",
+                  "    packaging {\n        jniLibs {\n            useLegacyPackaging = false\n        }\n    }\n    compileOptions {",
                   1,
               )
           p.write_text(txt, encoding="utf-8")
@@ -358,6 +360,26 @@ jobs:
           else
             "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --verbose "$apk"
           fi
+          python3 - "$apk" <<'PY'
+          import struct, sys, zipfile
+          apk = sys.argv[1]
+          with zipfile.ZipFile(apk) as zf:
+              for info in zf.infolist():
+                  if not (info.filename.startswith("lib/arm64-v8a/") and info.filename.endswith(".so")):
+                      continue
+                  data = zf.read(info.filename)
+                  e_phoff = struct.unpack_from("<Q", data, 32)[0]
+                  e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+                  aligns = []
+                  for i in range(e_phnum):
+                      off = e_phoff + i * e_phentsize
+                      p_type, _, _, _, _, _, _, p_align = struct.unpack_from("<IIQQQQQQ", data, off)
+                      if p_type == 1:
+                          aligns.append(p_align)
+                  print(f"ELF {info.filename}: compress={info.compress_type} PT_LOAD aligns={aligns}")
+                  if not aligns or any(a < 16384 for a in aligns):
+                      raise SystemExit(f"16KB alignment check failed for {info.filename}: {aligns}")
+          PY
       - uses: actions/upload-artifact@v7
         with:
           name: android-universal-${{ env.APK_VARIANT }}

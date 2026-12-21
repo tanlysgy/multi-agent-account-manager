@@ -269,7 +269,7 @@ impl SessionManager {
     };
     let clamped_top = top_offset.and_then(|v| {
       if v.is_finite() {
-        Some(v.clamp(0.0, 200.0))
+        Some(v.clamp(0.0, 260.0))
       } else {
         None
       }
@@ -402,7 +402,12 @@ impl SessionManager {
         let _ = main_win.set_theme(theme);
       }
     }
-    #[cfg(not(desktop))]
+    #[cfg(mobile)]
+    {
+      let _ = mode;
+      let _ = crate::platform::mobile::set_ui_theme(app, effective_dark).await;
+    }
+    #[cfg(not(any(desktop, mobile)))]
     let _ = (app, mode);
     Ok(())
   }
@@ -1376,7 +1381,7 @@ impl SessionManager {
 
   #[cfg(desktop)]
   pub(super) fn record_recent_download(&self, download_id: u64, path: PathBuf) {
-    let mut recent = self.recent_downloads.lock().unwrap();
+    let mut recent = self.recent_downloads.lock().unwrap_or_else(|e| e.into_inner());
     recent.insert(download_id, path);
     while recent.len() > 32 {
       if let Some(&oldest_id) = recent.keys().min() {
@@ -1498,7 +1503,7 @@ impl SessionManager {
 
   #[cfg(desktop)]
   pub(super) fn configured_download_directory(&self) -> Option<PathBuf> {
-    let directory = self.download_directory.read().unwrap().clone();
+    let directory = self.download_directory.read().unwrap_or_else(|e| e.into_inner()).clone();
     directory.filter(|path| path.is_dir())
   }
 
@@ -1739,7 +1744,7 @@ impl SessionManager {
       }
       tauri::webview::DownloadEvent::Finished { url, path, success } => {
         let entry = {
-          let mut map = pending.lock().unwrap();
+          let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
           let popped = map.get_mut(url.as_str()).and_then(VecDeque::pop_front);
           if map.get(url.as_str()).is_some_and(VecDeque::is_empty) {
             map.remove(url.as_str());
@@ -2840,7 +2845,7 @@ impl SessionManager {
     let tx_inner = Arc::clone(&tx_cell);
     if webview
       .eval_with_callback(DOM_PAINT_READY_JS, move |raw| {
-        if let Some(sender) = tx_inner.lock().unwrap().take() {
+        if let Some(sender) = tx_inner.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = sender.send(raw);
         }
       })
@@ -3613,7 +3618,7 @@ impl SessionManager {
     oauth_url: &str,
   ) {
     {
-      let mut state = self.hark_login_state.lock().unwrap();
+      let mut state = self.hark_login_state.lock().unwrap_or_else(|e| e.into_inner());
       let now = now_ms();
       if let Some((ref prev_uuid, prev_ms)) = state.last_browser_open {
         if prev_uuid == uuid && now.saturating_sub(prev_ms) < 2500 {
@@ -3692,7 +3697,7 @@ impl SessionManager {
         }
       };
 
-      let (nonce, browser_url) = self.hark_login_state.lock().unwrap().register(uuid, started);
+      let (nonce, browser_url) = self.hark_login_state.lock().unwrap_or_else(|e| e.into_inner()).register(uuid, started);
 
       {
         let mut locked = self.inner.lock().await;
@@ -3704,7 +3709,7 @@ impl SessionManager {
       }
 
       if let Err(err) = platform::mobile::open_auth_tab(app, &browser_url).await {
-        self.hark_login_state.lock().unwrap().nonces.remove(&nonce);
+        self.hark_login_state.lock().unwrap_or_else(|e| e.into_inner()).nonces.remove(&nonce);
         self.finish_hark_oauth_error(app, uuid, err).await;
       }
     }
@@ -3725,7 +3730,7 @@ impl SessionManager {
         return;
       }
     };
-    let (nonce, browser_url) = self.hark_login_state.lock().unwrap().register(uuid, started);
+    let (nonce, browser_url) = self.hark_login_state.lock().unwrap_or_else(|e| e.into_inner()).register(uuid, started);
     let result = async {
       let callback_url =
         platform::mobile::authenticate_web_session(app, &browser_url, "hark-desktop", false).await?;
@@ -3745,7 +3750,7 @@ impl SessionManager {
     }
     .await;
     if let Err(err) = result {
-      self.hark_login_state.lock().unwrap().nonces.remove(&nonce);
+      self.hark_login_state.lock().unwrap_or_else(|e| e.into_inner()).nonces.remove(&nonce);
       self.finish_hark_oauth_error(app, uuid, err).await;
     }
   }
@@ -4827,7 +4832,7 @@ impl SessionManager {
     let tx_inner = Arc::clone(&tx_cell);
     webview
       .eval_with_callback(IDENTITY_PROBE_JS, move |raw| {
-        if let Some(sender) = tx_inner.lock().unwrap().take() {
+        if let Some(sender) = tx_inner.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = sender.send(raw);
         }
       })

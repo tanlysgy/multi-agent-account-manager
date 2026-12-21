@@ -553,6 +553,7 @@ pub async fn test_subscription_nodes_temp(
   nodes: &[SubscriptionNode],
   _bypass_tun: bool,
   enable_ipv6: bool,
+  target_url: Option<&str>,
 ) -> Result<Vec<NodeProbe>, String> {
   static PROBE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
   let _guard = PROBE_LOCK.lock().await;
@@ -603,10 +604,19 @@ pub async fn test_subscription_nodes_temp(
     .map_err(|error| format!("订阅节点测速任务失败: {error}"))??;
     results.extend(invalid_probes);
     if !endpoints.is_empty() {
+      let target_owned = target_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
       results.extend(
         stream::iter(endpoints)
-          .map(|(node, port)| async move {
-            let outcome = crate::platform::test_proxy_node_latency(loopback_url(port).as_str())
+          .map(|(node, port)| {
+            let target_ref = target_owned.clone();
+            async move {
+              let outcome = crate::platform::test_proxy_node_for_target(
+                loopback_url(port).as_str(),
+                target_ref.as_deref(),
+              )
               .await
               .and_then(|result| {
                 if result.ok {
@@ -615,7 +625,8 @@ pub async fn test_subscription_nodes_temp(
                   Err(result.message)
                 }
               });
-            (node.id, node.name, outcome)
+              (node.id, node.name, outcome)
+            }
           })
           .buffer_unordered(MOBILE_TEST_CONCURRENCY)
           .collect::<Vec<_>>()

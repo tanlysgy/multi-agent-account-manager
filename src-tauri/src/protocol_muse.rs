@@ -4994,6 +4994,10 @@ async fn try_recover_muse_reply_from_history(
       if entries.is_empty() && state.baseline_history_seq.is_none() && has_seen {
         entries = muse_history_turn(&hist_val, "", Some(&state.seen_message_ids));
       }
+      collect_muse_widgets_from_value(&hist_val, &mut state.widgets);
+      for entry in &entries {
+        collect_muse_widgets_from_value(entry, &mut state.widgets);
+      }
       let recovered = extract_muse_reply_text_from_entries(&entries);
       let rec_trim = recovered.trim();
       let cur_trim = state.reply_text.trim();
@@ -5010,6 +5014,13 @@ async fn try_recover_muse_reply_from_history(
           "[muse-stream] recovered reply from /chat/history len={}",
           state.reply_text.len()
         );
+      }
+      let before_widget_len = state.reply_text.len();
+      refresh_muse_reply_widgets(state, &None);
+      if state.reply_text.len() > before_widget_len {
+        state.saw_message_done = true;
+        state.last_meaningful_event_at = Instant::now();
+        recovered_any = true;
       }
       let hist_cands = extract_muse_media_from_entries(&entries);
       if !hist_cands.is_empty() {
@@ -5306,6 +5317,16 @@ fn muse_effective_expected_media_kind(state: &MuseStreamState) -> Option<&str> {
 }
 
 fn muse_awaiting_expected_media(state: &MuseStreamState) -> bool {
+  let text = state.reply_text.trim();
+  if !text.is_empty()
+    && (state.widgets.values().any(muse_widget_is_interactive)
+      || text.contains("[[muse_options]]")
+      || text.contains("[[hatch_widget:")
+      || muse_text_asks_user_choice(text)
+      || muse_text_looks_like_refusal_or_error(text))
+  {
+    return false;
+  }
   if state.expected_media_kind.is_some() {
     return !muse_state_has_expected_media(state);
   }
@@ -5366,7 +5387,7 @@ pub(crate) fn muse_text_promises_async_media(text: &str) -> bool {
   KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
-fn muse_text_looks_like_refusal_or_error(text: &str) -> bool {
+pub(crate) fn muse_text_looks_like_refusal_or_error(text: &str) -> bool {
   let lower = text.trim().to_ascii_lowercase();
   if lower.is_empty() {
     return false;
@@ -6696,6 +6717,25 @@ async fn stream_muse_reply_core_ext(
           return (res, state.captured_candidates);
         }
         if muse_can_arm_settle(&state) {
+          let cur_trim = state.reply_text.trim();
+          let looks_truncated = cur_trim.chars().count() < 40
+            || !matches!(
+              cur_trim.chars().last(),
+              Some('。' | '！' | '？' | '.' | '!' | '?' | '`' | ')' | '）' | ']' | '】' | '"' | '”')
+            );
+          if looks_truncated
+            && (!state.sent_node_id.trim().is_empty()
+              || state.baseline_history_seq.is_some()
+              || !state.seen_message_ids.is_empty())
+          {
+            let recovered =
+              try_recover_muse_reply_from_history(conn, proxy_url, cookie_header, &mut state).await;
+            if recovered {
+              if let Some(ref tx) = progress_tx {
+                let _ = tx.send(state.reply_text.clone());
+              }
+            }
+          }
           finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
           eprintln!(
             "[muse-stream] exit reason=settle elapsed={}s text_len={} media={}",
@@ -6861,7 +6901,7 @@ async fn stream_muse_reply_core_ext(
         if state.saw_unmatched_approval_signal
           && !muse_state_has_output(&state)
           && no_active_wait
-          && quiet_elapsed >= Duration::from_secs(12)
+          && quiet_elapsed >= Duration::from_secs(20)
         {
           if let Some(approval) = fetch_matching_pending_approval_with_retry(
             conn,
@@ -6888,6 +6928,20 @@ async fn stream_muse_reply_core_ext(
               return (res, state.captured_candidates);
             }
             continue;
+          }
+          if !state.sent_node_id.trim().is_empty()
+            || state.baseline_history_seq.is_some()
+            || !state.seen_message_ids.is_empty()
+          {
+            let _ =
+              try_recover_muse_reply_from_history(conn, proxy_url, cookie_header, &mut state).await;
+            if muse_state_has_output(&state) {
+              state.saw_unmatched_approval_signal = false;
+              if let Some(ref tx) = progress_tx {
+                let _ = tx.send(state.reply_text.clone());
+              }
+              continue;
+            }
           }
           break;
         }
