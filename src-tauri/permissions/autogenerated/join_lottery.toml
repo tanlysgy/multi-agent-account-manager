@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-join-lottery"
+description = "Enables the join_lottery command without any pre-configured scope."
+commands.allow = ["join_lottery"]
+
+[[permission]]
+identifier = "deny-join-lottery"
+description = "Denies the join_lottery command without any pre-configured scope."
+commands.deny = ["join_lottery"]

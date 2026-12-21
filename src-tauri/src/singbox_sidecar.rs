@@ -2219,7 +2219,9 @@ pub(crate) fn apply_probe_route_info(
       .unwrap_or_default();
     result.exit_ip = Some(ip.clone());
     result.exit_location = loc;
-    result.message = format!("{route_tag} · {} · 出口 {ip}{loc_part}", result.message);
+    result.message = format!("{route_tag} · {} · 出口 IP {ip}{loc_part}", result.message);
+  } else if result.ok {
+    result.message = format!("{route_tag} · {} · 出口 IP 获取超时", result.message);
   } else {
     result.message = format!("{route_tag} · {}", result.message);
   }
@@ -2264,6 +2266,114 @@ mod desktop_runtime {
   static CHAINED_ACCOUNT_URLS: OnceLock<std::sync::RwLock<HashMap<String, Url>>> =
     OnceLock::new();
   static RELAY_LOCAL_URL: OnceLock<std::sync::RwLock<Option<Url>>> = OnceLock::new();
+  static RUNTIME_STDERR_LINES: OnceLock<Mutex<std::collections::VecDeque<(std::time::Instant, String)>>> =
+    OnceLock::new();
+
+  fn sanitize_singbox_stderr_line(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+      return None;
+    }
+    let cleaned = trimmed
+      .strip_prefix("ERROR[")
+      .or_else(|| trimmed.strip_prefix("WARN["))
+      .or_else(|| trimmed.strip_prefix("FATAL["))
+      .and_then(|rest| rest.split_once(']').map(|(_, after)| after.trim()))
+      .unwrap_or(trimmed);
+    if cleaned.is_empty() {
+      return None;
+    }
+    Some(cleaned.chars().take(160).collect())
+  }
+
+  fn spawn_stderr_drainer(
+    child: &mut Child,
+    capture_ring: bool,
+  ) -> Option<(Option<std::sync::Arc<Mutex<Vec<String>>>>, std::thread::JoinHandle<()>)> {
+    let stderr = child.stderr.take()?;
+    let local_buf = if capture_ring {
+      None
+    } else {
+      Some(std::sync::Arc::new(Mutex::new(Vec::<String>::new())))
+    };
+    let local_buf_clone = local_buf.clone();
+    let handle = std::thread::spawn(move || {
+      use std::io::{BufRead, BufReader};
+      let reader = BufReader::new(stderr);
+      for line in reader.lines().map_while(Result::ok) {
+        let Some(cleaned) = sanitize_singbox_stderr_line(&line) else {
+          continue;
+        };
+        if capture_ring {
+          let ring = RUNTIME_STDERR_LINES.get_or_init(|| Mutex::new(std::collections::VecDeque::new()));
+          if let Ok(mut guard) = ring.lock() {
+            while guard.len() >= 16 {
+              guard.pop_front();
+            }
+            guard.push_back((std::time::Instant::now(), cleaned));
+          }
+        } else if let Some(ref buf) = local_buf_clone {
+          if let Ok(mut guard) = buf.lock() {
+            if guard.len() >= 16 {
+              guard.remove(0);
+            }
+            guard.push(cleaned);
+          }
+        }
+      }
+    });
+    Some((local_buf, handle))
+  }
+
+  pub fn recent_runtime_stderr_hint() -> Option<String> {
+    let ring = RUNTIME_STDERR_LINES.get()?;
+    let guard = ring.lock().ok()?;
+    let now = std::time::Instant::now();
+    guard
+      .iter()
+      .rev()
+      .find(|(ts, _)| now.duration_since(*ts) <= Duration::from_secs(12))
+      .map(|(_, line)| line.clone())
+  }
+
+  pub fn is_runtime_alive() -> bool {
+    let Some(lock) = CHILD_STATE.get() else {
+      return false;
+    };
+    let Ok(mut guard) = lock.lock() else {
+      return false;
+    };
+    let Some(ref mut managed) = *guard else {
+      return false;
+    };
+    matches!(managed.child.try_wait(), Ok(None))
+  }
+
+  pub fn is_managed_local_port(port: u16) -> bool {
+    if port == 0 {
+      return false;
+    }
+    if let Some(lock) = CHILD_STATE.get() {
+      if let Ok(guard) = lock.lock() {
+        if let Some(ref managed) = *guard {
+          if managed.ports.contains(&port) {
+            return true;
+          }
+        }
+      }
+    }
+    if let Some(lock) = POOL_LOCAL_URLS.get() {
+      if let Ok(guard) = lock.read() {
+        if guard
+          .values()
+          .any(|nodes| nodes.iter().any(|n| n.url.port() == Some(port)))
+        {
+          return true;
+        }
+      }
+    }
+    false
+  }
 
   pub fn resolve_singbox_binary() -> Result<PathBuf, String> {
     #[cfg(windows)]
@@ -2446,6 +2556,7 @@ mod desktop_runtime {
           match spawn_singbox_process(&bin_path, &config_path) {
             Ok(mut new_child) => {
               if wait_ports_ready(&ports, &mut new_child).await.is_ok() {
+                let _ = spawn_stderr_drainer(&mut new_child, true);
                 let mut swapped = false;
                 if let Some(lock) = CHILD_STATE.get() {
                   if let Ok(mut guard) = lock.lock() {
@@ -2979,9 +3090,10 @@ mod desktop_runtime {
       break;
     }
 
-    let Some((pool_ports, relay_port, chain_ports, cfg_path, child)) = started_tuple else {
+    let Some((pool_ports, relay_port, chain_ports, cfg_path, mut child)) = started_tuple else {
       return Err(last_start_err.unwrap_or_else(|| "启动 sing-box 内核失败".to_string()));
     };
+    let _ = spawn_stderr_drainer(&mut child, true);
 
     let mut next_map: HashMap<String, Vec<PoolLocalNode>> = HashMap::new();
     for ((pid, node, _), port) in active_items.iter().zip(pool_ports.iter()) {
@@ -3096,19 +3208,45 @@ mod desktop_runtime {
       let _ = std::fs::remove_file(&cfg_path);
       return Err(err);
     }
+    let drainer = spawn_stderr_drainer(&mut child, false);
 
     let local_proxy = format!("http://127.0.0.1:{port}");
-    let (res, exit_info) = tokio::join!(
-      crate::platform::test_account_proxy(entry_url, &local_proxy),
-      crate::platform::probe_proxy_exit_ip(&local_proxy)
-    );
+    let mut result = crate::platform::test_account_proxy(entry_url, &local_proxy).await?;
+    let exit_info = if result.ok {
+      crate::platform::probe_proxy_exit_ip(&local_proxy).await
+    } else {
+      None
+    };
 
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_file(&cfg_path);
+    let stderr_buf = if let Some((buf, handle)) = drainer {
+      let _ = handle.join();
+      buf
+    } else {
+      None
+    };
 
-    let result = res?;
-    let route_tag = format!("中转({}) → 落地代理", relay_spec.label);
+    if !result.ok {
+      if let Some(hint) = stderr_buf
+        .as_ref()
+        .and_then(|b| b.lock().ok())
+        .and_then(|lines| lines.last().cloned())
+      {
+        if !result.message.contains(&hint) {
+          result.message = format!("{} · 内核日志: {hint}", result.message);
+        }
+      }
+    }
+    let landing_target = Url::parse(landing_url)
+      .ok()
+      .and_then(|u| u.host_str().map(|h| match u.port() {
+        Some(p) => format!("{h}:{p}"),
+        None => h.to_string(),
+      }))
+      .unwrap_or_else(|| "落地代理".to_string());
+    let route_tag = format!("中转({}) → 落地({landing_target})", relay_spec.label);
     Ok(apply_probe_route_info(result, &route_tag, exit_info))
   }
 
@@ -3162,18 +3300,37 @@ mod desktop_runtime {
       let _ = std::fs::remove_file(&cfg_path);
       return Err(err);
     }
+    let drainer = spawn_stderr_drainer(&mut child, false);
 
     let local_proxy = format!("http://127.0.0.1:{port}");
-    let (res, exit_info) = tokio::join!(
-      crate::platform::test_account_proxy(entry_url, &local_proxy),
-      crate::platform::probe_proxy_exit_ip(&local_proxy)
-    );
+    let mut result = crate::platform::test_account_proxy(entry_url, &local_proxy).await?;
+    let exit_info = if result.ok {
+      crate::platform::probe_proxy_exit_ip(&local_proxy).await
+    } else {
+      None
+    };
 
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_file(&cfg_path);
+    let stderr_buf = if let Some((buf, handle)) = drainer {
+      let _ = handle.join();
+      buf
+    } else {
+      None
+    };
 
-    let result = res?;
+    if !result.ok {
+      if let Some(hint) = stderr_buf
+        .as_ref()
+        .and_then(|b| b.lock().ok())
+        .and_then(|lines| lines.last().cloned())
+      {
+        if !result.message.contains(&hint) {
+          result.message = format!("{} · 内核日志: {hint}", result.message);
+        }
+      }
+    }
     Ok(apply_probe_route_info(result, route_tag, exit_info))
   }
 
@@ -3241,6 +3398,7 @@ mod desktop_runtime {
       let _ = std::fs::remove_file(&cfg_path);
       return Err(err);
     }
+    let _batch_drainer = spawn_stderr_drainer(&mut child, false);
 
     let client = crate::platform::new_reqwest_client_builder_with_alpn(true)
       .http1_only()
@@ -3389,9 +3547,25 @@ mod desktop_runtime {
 #[allow(unused_imports)]
 pub use desktop_runtime::{
   get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies, get_relay_local_proxy,
-  get_skipped_pool_node_reason, probe_chained_proxy_temp, probe_subscription_node_temp,
-  shutdown_all, sync_pools, sync_runtime, test_subscription_nodes_temp,
+  get_skipped_pool_node_reason, is_managed_local_port, is_runtime_alive, probe_chained_proxy_temp,
+  probe_subscription_node_temp, recent_runtime_stderr_hint, shutdown_all, sync_pools, sync_runtime,
+  test_subscription_nodes_temp,
 };
+
+#[cfg(not(desktop))]
+pub fn is_runtime_alive() -> bool {
+  true
+}
+
+#[cfg(not(desktop))]
+pub fn is_managed_local_port(_port: u16) -> bool {
+  false
+}
+
+#[cfg(not(desktop))]
+pub fn recent_runtime_stderr_hint() -> Option<String> {
+  None
+}
 
 #[cfg(desktop)]
 #[allow(dead_code)]

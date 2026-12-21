@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-sponsors"
+description = "Enables the get_sponsors command without any pre-configured scope."
+commands.allow = ["get_sponsors"]
+
+[[permission]]
+identifier = "deny-get-sponsors"
+description = "Denies the get_sponsors command without any pre-configured scope."
+commands.deny = ["get_sponsors"]

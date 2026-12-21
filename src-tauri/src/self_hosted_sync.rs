@@ -1149,6 +1149,7 @@ impl SelfHostedRealtimeRuntime {
         let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
         heartbeat.tick().await;
         let mut hb_ticks = 0u64;
+        let mut last_inbound_at = std::time::Instant::now();
 
         loop {
           if rt.generation.load(Ordering::SeqCst) != next_gen {
@@ -1161,6 +1162,10 @@ impl SelfHostedRealtimeRuntime {
               return;
             }
             _ = heartbeat.tick() => {
+              if last_inbound_at.elapsed() >= Duration::from_secs(60) {
+                let _ = ws_tx.close().await;
+                break;
+              }
               let ping_msg = json!({ "type": "ping" }).to_string();
               if ws_tx.send(Message::Text(ping_msg.into())).await.is_err() {
                 break;
@@ -1173,6 +1178,13 @@ impl SelfHostedRealtimeRuntime {
                   mgr_hb.push_local_host_presence(&app_hb).await;
                 });
               }
+              if hb_ticks % 3 == 0 {
+                let mgr_catchup = Arc::clone(&mgr);
+                let app_catchup = app.clone();
+                tauri::async_runtime::spawn(async move {
+                  let _ = mgr_catchup.self_hosted_sync_pull_events_internal(&app_catchup).await;
+                });
+              }
             }
             msg_opt = ws_rx.next() => {
               let Some(msg_res) = msg_opt else {
@@ -1181,6 +1193,7 @@ impl SelfHostedRealtimeRuntime {
               let Ok(msg) = msg_res else {
                 break;
               };
+              last_inbound_at = std::time::Instant::now();
               match msg {
                 Message::Text(txt) => {
                   if let Ok(val) = serde_json::from_str::<Value>(&txt) {
@@ -1213,12 +1226,32 @@ impl SelfHostedRealtimeRuntime {
                           });
                         }
                         if source_dev != local_device_id {
+                          let cur_cursor = mgr.current_self_hosted_cursor().await;
+                          let mut need_catchup = false;
                           if let Some(ev_val) = val.get("events") {
                             if let Ok(envelopes) = serde_json::from_value::<Vec<SelfHostedEventEnvelope>>(ev_val.clone()) {
                               if !envelopes.is_empty() {
-                                let _ = mgr.apply_self_hosted_sync_events(&app, envelopes).await;
+                                let min_seq = envelopes.iter().map(|e| e.seq).min().unwrap_or(0);
+                                let max_env_seq = envelopes.iter().map(|e| e.seq).max().unwrap_or(0);
+                                if min_seq > cur_cursor.saturating_add(1) {
+                                  need_catchup = true;
+                                } else {
+                                  let _ = mgr.apply_self_hosted_sync_events(&app, envelopes).await;
+                                  if srv_seq > max_env_seq {
+                                    need_catchup = true;
+                                  }
+                                }
+                              } else if srv_seq > cur_cursor {
+                                need_catchup = true;
                               }
+                            } else if srv_seq > cur_cursor {
+                              need_catchup = true;
                             }
+                          } else if srv_seq > cur_cursor {
+                            need_catchup = true;
+                          }
+                          if need_catchup {
+                            let _ = mgr.self_hosted_sync_pull_events_internal(&app).await;
                           }
                         }
                       }
@@ -1236,6 +1269,10 @@ impl SelfHostedRealtimeRuntime {
                     }
                   }
                 }
+                Message::Ping(payload) => {
+                  let _ = ws_tx.send(Message::Pong(payload)).await;
+                }
+                Message::Pong(_) => {}
                 Message::Close(_) => break,
                 _ => {}
               }

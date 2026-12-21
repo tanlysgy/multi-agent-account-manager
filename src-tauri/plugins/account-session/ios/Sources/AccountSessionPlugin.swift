@@ -191,16 +191,41 @@ enum IosMediaSaver {
   }
 
   static func saveImageFileToPhotoLibrary(fileUrl: URL, completion: @escaping (Bool) -> Void) {
+    let hasAddUsage = (Bundle.main.object(forInfoDictionaryKey: "NSPhotoLibraryAddUsageDescription") as? String)?
+      .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    let hasFullUsage = (Bundle.main.object(forInfoDictionaryKey: "NSPhotoLibraryUsageDescription") as? String)?
+      .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+
     let performSave: () -> Void = {
       PHPhotoLibrary.shared().performChanges({
         PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: fileUrl)
       }) { success, _ in
-        DispatchQueue.main.async {
-          completion(success)
+        if success {
+          DispatchQueue.main.async {
+            completion(true)
+          }
+          return
+        }
+        guard let image = UIImage(contentsOfFile: fileUrl.path) else {
+          DispatchQueue.main.async {
+            completion(false)
+          }
+          return
+        }
+        PHPhotoLibrary.shared().performChanges({
+          PHAssetChangeRequest.creationRequestForAsset(from: image)
+        }) { fallbackSuccess, _ in
+          DispatchQueue.main.async {
+            completion(fallbackSuccess)
+          }
         }
       }
     }
     if #available(iOS 14, *) {
+      guard hasAddUsage else {
+        DispatchQueue.main.async { completion(false) }
+        return
+      }
       let status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
       if status == .authorized || status == .limited {
         performSave()
@@ -216,6 +241,10 @@ enum IosMediaSaver {
         DispatchQueue.main.async { completion(false) }
       }
     } else {
+      guard hasFullUsage else {
+        DispatchQueue.main.async { completion(false) }
+        return
+      }
       let status = PHPhotoLibrary.authorizationStatus()
       if status == .authorized {
         performSave()

@@ -8,5 +8,7 @@
   <true/>
   <key>NSPhotoLibraryAddUsageDescription</key>
   <string>保存图片和媒体文件到您的系统相册</string>
+  <key>NSPhotoLibraryUsageDescription</key>
+  <string>访问您的系统相册以保存或选择图片</string>
 </dict>
 </plist>

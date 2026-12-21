@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-claim-lottery-win"
+description = "Enables the claim_lottery_win command without any pre-configured scope."
+commands.allow = ["claim_lottery_win"]
+
+[[permission]]
+identifier = "deny-claim-lottery-win"
+description = "Denies the claim_lottery_win command without any pre-configured scope."
+commands.deny = ["claim_lottery_win"]

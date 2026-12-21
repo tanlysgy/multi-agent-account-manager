@@ -1,0 +1,1118 @@
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex, OnceCell};
+use url::Url;
+
+const PRO_PUBLIC_KEY_B64: &str = match option_env!("DIEHAO_PRO_PUBLIC_KEY_B64") {
+  Some(v) => v,
+  None => "",
+};
+
+const SPONSORS_SIGN_PREFIX: &str = "DHSPN1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SponsorItem {
+  pub id: String,
+  pub name: String,
+  #[serde(default)]
+  pub logo_url: String,
+  #[serde(default)]
+  pub category: String,
+  #[serde(default)]
+  pub tagline: String,
+  #[serde(default)]
+  pub perks: Vec<String>,
+  #[serde(default = "default_placements")]
+  pub placements: Vec<String>,
+  #[serde(default)]
+  pub featured: bool,
+  #[serde(default)]
+  pub badge: String,
+  #[serde(default = "default_badge_tone")]
+  pub badge_tone: String,
+  #[serde(default)]
+  pub coupon_code: String,
+  #[serde(default)]
+  pub coupon_note: String,
+  #[serde(default = "default_platforms")]
+  pub platforms: Vec<String>,
+  #[serde(default)]
+  pub min_version: String,
+  #[serde(default)]
+  pub max_version: String,
+  #[serde(default = "default_cta_text")]
+  pub cta_text: String,
+  pub link_url: String,
+  #[serde(default)]
+  pub weight: i64,
+  #[serde(default = "default_true")]
+  pub enabled: bool,
+  #[serde(default = "default_public_visibility")]
+  pub visibility: String,
+  #[serde(default)]
+  pub start_at_ms: i64,
+  #[serde(default)]
+  pub end_at_ms: i64,
+}
+
+fn default_placements() -> Vec<String> {
+  vec!["welfare".to_string()]
+}
+
+fn default_badge_tone() -> String {
+  "accent".to_string()
+}
+
+fn default_platforms() -> Vec<String> {
+  vec!["all".to_string()]
+}
+
+fn default_cta_text() -> String {
+  "前往领取".to_string()
+}
+
+fn default_true() -> bool {
+  true
+}
+
+fn default_public_visibility() -> String {
+  "public".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SponsorsPayload {
+  pub enabled: bool,
+  #[serde(default)]
+  pub visibility: String,
+  #[serde(default)]
+  pub preview_mode: bool,
+  pub entry_text: String,
+  pub entry_badge: String,
+  pub title: String,
+  pub subtitle: String,
+  pub items: Vec<SponsorItem>,
+  pub version: i64,
+  pub updated_at_ms: i64,
+}
+
+impl SponsorsPayload {
+  pub fn disabled() -> Self {
+    Self {
+      enabled: false,
+      visibility: "off".to_string(),
+      preview_mode: false,
+      entry_text: "赞助商".to_string(),
+      entry_badge: String::new(),
+      title: "赞助商".to_string(),
+      subtitle: String::new(),
+      items: Vec::new(),
+      version: 0,
+      updated_at_ms: 0,
+    }
+  }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LotteryPrize {
+  pub name: String,
+  pub kind: String,
+  #[serde(default)]
+  pub value: String,
+  pub count: usize,
+  #[serde(default)]
+  pub link_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LotteryRound {
+  pub id: String,
+  pub title: String,
+  #[serde(default)]
+  pub description: String,
+  #[serde(default)]
+  pub prizes: Vec<LotteryPrize>,
+  pub status: String,
+  #[serde(default = "default_public_visibility")]
+  pub visibility: String,
+  #[serde(default)]
+  pub require_device: bool,
+  #[serde(default)]
+  pub require_email: bool,
+  #[serde(default)]
+  pub min_account_age_hours: i64,
+  #[serde(default)]
+  pub start_at_ms: i64,
+  #[serde(default)]
+  pub draw_at_ms: i64,
+  #[serde(default)]
+  pub drawn_at_ms: i64,
+  #[serde(default)]
+  pub created_at_ms: i64,
+  #[serde(default)]
+  pub entry_count: i64,
+  #[serde(default)]
+  pub winner_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LotteryWinItem {
+  pub id: String,
+  #[serde(default)]
+  pub round_id: String,
+  #[serde(default)]
+  pub round_title: String,
+  pub prize_name: String,
+  pub prize_kind: String,
+  #[serde(default)]
+  pub prize_value: String,
+  #[serde(default)]
+  pub reward_code: String,
+  #[serde(default)]
+  pub link_url: String,
+  #[serde(default)]
+  pub status: String,
+  #[serde(default = "default_empty_obj")]
+  pub payload: Value,
+  #[serde(default)]
+  pub admin_note: String,
+  #[serde(default)]
+  pub created_at_ms: i64,
+  #[serde(default)]
+  pub issued_at_ms: i64,
+  #[serde(default)]
+  pub claimed_at_ms: i64,
+}
+
+fn default_empty_obj() -> Value {
+  json!({})
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LotteryPublicWinner {
+  pub username_masked: String,
+  pub prize_name: String,
+  pub prize_kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LotteryCurrentPayload {
+  pub logged_in: bool,
+  #[serde(default)]
+  pub preview_mode: bool,
+  pub need_email_bind: bool,
+  pub unclaimed_count: i64,
+  pub round: Option<LotteryRound>,
+  pub joined: bool,
+  pub eligible: bool,
+  pub ineligible_reason: String,
+  pub my_win: Option<LotteryWinItem>,
+  pub my_wins: Vec<LotteryWinItem>,
+  pub winners: Vec<LotteryPublicWinner>,
+}
+
+impl LotteryCurrentPayload {
+  pub fn empty() -> Self {
+    Self {
+      logged_in: false,
+      preview_mode: false,
+      need_email_bind: false,
+      unclaimed_count: 0,
+      round: None,
+      joined: false,
+      eligible: false,
+      ineligible_reason: String::new(),
+      my_win: None,
+      my_wins: Vec::new(),
+      winners: Vec::new(),
+    }
+  }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyWinsPayload {
+  pub logged_in: bool,
+  pub unclaimed_count: i64,
+  pub items: Vec<LotteryWinItem>,
+}
+
+impl MyWinsPayload {
+  pub fn empty() -> Self {
+    Self {
+      logged_in: false,
+      unclaimed_count: 0,
+      items: Vec::new(),
+    }
+  }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LotteryJoinResult {
+  pub round_id: String,
+  pub joined: bool,
+  pub already_joined: bool,
+  pub entry_count: i64,
+}
+
+struct SponsorsCacheEntry {
+  cache_key: String,
+  etag: String,
+  fetched_at: Instant,
+  payload: SponsorsPayload,
+}
+
+fn token_fingerprint(token: Option<&str>) -> String {
+  let Some(raw) = token.map(str::trim).filter(|s| !s.is_empty()) else {
+    return "anon".to_string();
+  };
+  let mut h: u64 = 0xcbf29ce484222325;
+  for &b in raw.as_bytes() {
+    h ^= b as u64;
+    h = h.wrapping_mul(0x100000001b3);
+  }
+  format!("{h:016x}")
+}
+
+struct LotteryCacheEntry {
+  cache_key: String,
+  fetched_at: Instant,
+  payload: LotteryCurrentPayload,
+}
+
+static SPONSORS_CACHE: OnceCell<Mutex<Option<SponsorsCacheEntry>>> = OnceCell::const_new();
+static LOTTERY_CACHE: OnceCell<Mutex<Option<LotteryCacheEntry>>> = OnceCell::const_new();
+static SPONSORS_CACHE_GEN: AtomicU64 = AtomicU64::new(0);
+static LOTTERY_CACHE_GEN: AtomicU64 = AtomicU64::new(0);
+static SHARED_HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+fn now_ms_i64() -> i64 {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.as_millis() as i64)
+    .unwrap_or(0)
+}
+
+fn is_safe_http_url(raw: &str) -> bool {
+  let Ok(parsed) = Url::parse(raw.trim()) else {
+    return false;
+  };
+  matches!(parsed.scheme(), "https" | "http")
+    && parsed.host_str().is_some_and(|h| !h.is_empty())
+}
+
+fn is_safe_external_link_url(raw: &str) -> bool {
+  let Ok(parsed) = Url::parse(raw.trim()) else {
+    return false;
+  };
+  parsed.scheme() == "https" && parsed.host_str().is_some_and(|h| !h.is_empty())
+}
+
+fn is_safe_data_image_url(raw: &str) -> bool {
+  let clean = raw.trim();
+  if clean.len() > 720 * 1024 {
+    return false;
+  }
+  let lower = clean.to_ascii_lowercase();
+  lower.starts_with("data:image/png;base64,")
+    || lower.starts_with("data:image/jpeg;base64,")
+    || lower.starts_with("data:image/jpg;base64,")
+    || lower.starts_with("data:image/webp;base64,")
+    || lower.starts_with("data:image/gif;base64,")
+}
+
+fn is_allowed_server_base(raw: &str) -> Option<String> {
+  let clean = raw.trim().trim_end_matches('/');
+  if clean.is_empty() {
+    return None;
+  }
+  let parsed = Url::parse(clean).ok()?;
+  if parsed.query().is_some() || parsed.fragment().is_some() {
+    return None;
+  }
+  let allowed = parsed.scheme() == "https"
+    || (parsed.scheme() == "http"
+      && parsed.host_str().is_some_and(|h| {
+        h.eq_ignore_ascii_case("127.0.0.1") || h.eq_ignore_ascii_case("localhost")
+      }));
+  if allowed {
+    Some(clean.to_string())
+  } else {
+    None
+  }
+}
+
+pub fn resolve_welfare_base_url(fallback_url: Option<&str>) -> Option<(String, bool)> {
+  if let Some(official) = crate::self_hosted_sync::official_server_url() {
+    if let Some(clean) = is_allowed_server_base(&official) {
+      return Some((clean, true));
+    }
+  }
+  if let Some(fb) = fallback_url.and_then(is_allowed_server_base) {
+    return Some((fb, false));
+  }
+  None
+}
+
+fn resolve_same_origin_token<'a>(
+  fallback_url: Option<&str>,
+  token: Option<&'a str>,
+  target_base: &str,
+) -> Option<&'a str> {
+  let clean_tok = token.map(str::trim).filter(|s| !s.is_empty())?;
+  let origin_url = fallback_url.map(str::trim).filter(|s| !s.is_empty())?;
+  if crate::self_hosted_sync::same_server_origin(origin_url, target_base) {
+    Some(clean_tok)
+  } else {
+    None
+  }
+}
+
+fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+  let res = SHARED_HTTP_CLIENT.get_or_init(|| {
+    crate::platform::new_reqwest_client_builder()
+      .user_agent(format!(
+        "multi-agent-account-manager/{}",
+        env!("CARGO_PKG_VERSION")
+      ))
+      .build()
+      .map_err(|e| format!("初始化网络客户端失败: {e}"))
+  });
+  res.as_ref().map_err(Clone::clone)
+}
+
+async fn inline_sponsor_logo_if_remote(raw_url: &str) -> String {
+  let clean = raw_url.trim();
+  if clean.is_empty() {
+    return String::new();
+  }
+  if is_safe_data_image_url(clean) {
+    return clean.to_string();
+  }
+  if !is_safe_http_url(clean) {
+    return String::new();
+  }
+  let Ok(client) = shared_http_client() else {
+    return String::new();
+  };
+  let Ok(resp) = client
+    .get(clean)
+    .timeout(Duration::from_secs(4))
+    .send()
+    .await
+  else {
+    return String::new();
+  };
+  if !resp.status().is_success() {
+    return String::new();
+  }
+  let mime = resp
+    .headers()
+    .get(reqwest::header::CONTENT_TYPE)
+    .and_then(|v| v.to_str().ok())
+    .unwrap_or("")
+    .split(';')
+    .next()
+    .unwrap_or("")
+    .trim()
+    .to_ascii_lowercase();
+  let safe_mime = match mime.as_str() {
+    "image/png" => "image/png",
+    "image/jpeg" | "image/jpg" => "image/jpeg",
+    "image/webp" => "image/webp",
+    "image/gif" => "image/gif",
+    _ => return String::new(),
+  };
+  let Ok(bytes) = resp.bytes().await else {
+    return String::new();
+  };
+  if bytes.is_empty() || bytes.len() > 512 * 1024 {
+    return String::new();
+  }
+  format!("data:{safe_mime};base64,{}", STANDARD.encode(&bytes))
+}
+
+fn filter_active_sponsors(mut payload: SponsorsPayload) -> SponsorsPayload {
+  let now = now_ms_i64();
+  payload.items.retain(|it| {
+    it.enabled
+      && (it.start_at_ms <= 0 || now >= it.start_at_ms)
+      && (it.end_at_ms <= 0 || now < it.end_at_ms)
+  });
+  payload.enabled = !payload.items.is_empty();
+  payload
+}
+
+fn decode_verifying_key(key_b64: &str) -> Result<VerifyingKey, String> {
+  let clean = key_b64.trim();
+  if clean.is_empty() {
+    return Err("未配置验签公钥".to_string());
+  }
+  let bytes = URL_SAFE_NO_PAD
+    .decode(clean)
+    .or_else(|_| STANDARD.decode(clean))
+    .map_err(|_| "验签公钥编码无效".to_string())?;
+  let arr: [u8; 32] = bytes
+    .try_into()
+    .map_err(|_| "验签公钥长度无效".to_string())?;
+  VerifyingKey::from_bytes(&arr).map_err(|_| "验签公钥格式无效".to_string())
+}
+
+fn verify_sponsors_signature(version: i64, raw_payload: &str, sig_b64: &str) -> Result<(), String> {
+  if version <= 0 || raw_payload.trim().is_empty() || sig_b64.trim().is_empty() {
+    return Err("赞助配置签名缺失".to_string());
+  }
+  let vk = decode_verifying_key(PRO_PUBLIC_KEY_B64)?;
+  let sig_bytes = URL_SAFE_NO_PAD
+    .decode(sig_b64.trim())
+    .map_err(|_| "赞助配置签名编码无效".to_string())?;
+  let sig_arr: [u8; 64] = sig_bytes
+    .try_into()
+    .map_err(|_| "赞助配置签名长度无效".to_string())?;
+  let sig = Signature::from_bytes(&sig_arr);
+  let msg = format!("{SPONSORS_SIGN_PREFIX}.{version}.{raw_payload}");
+  vk.verify_strict(msg.as_bytes(), &sig)
+    .map_err(|_| "赞助配置签名校验失败".to_string())
+}
+
+fn current_platform_tag() -> &'static str {
+  #[cfg(any(target_os = "android", target_os = "ios"))]
+  {
+    "mobile"
+  }
+  #[cfg(not(any(target_os = "android", target_os = "ios")))]
+  {
+    "desktop"
+  }
+}
+
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+  let clean = raw.trim().trim_start_matches('v').trim_start_matches('V');
+  if clean.is_empty() {
+    return None;
+  }
+  let base = clean.split('-').next().unwrap_or(clean);
+  let mut parts = base.split('.');
+  let maj = parts.next()?.parse::<u64>().ok()?;
+  let min = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+  let pat = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+  Some((maj, min, pat))
+}
+
+fn sponsor_matches_client(it: &SponsorItem) -> bool {
+  let plat = current_platform_tag();
+  let plat_ok = it.platforms.is_empty()
+    || it
+      .platforms
+      .iter()
+      .any(|p| p.eq_ignore_ascii_case("all") || p.eq_ignore_ascii_case(plat));
+  if !plat_ok {
+    return false;
+  }
+  if let Some(cur) = parse_semver_tuple(env!("CARGO_PKG_VERSION")) {
+    if let Some(min_v) = parse_semver_tuple(&it.min_version) {
+      if cur < min_v {
+        return false;
+      }
+    }
+    if let Some(max_v) = parse_semver_tuple(&it.max_version) {
+      if cur > max_v {
+        return false;
+      }
+    }
+  }
+  true
+}
+
+fn sanitize_sponsors(val: &Value, version: i64, updated_at_ms: i64) -> SponsorsPayload {
+  let enabled = val
+    .get("enabled")
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false);
+  if !enabled {
+    return SponsorsPayload::disabled();
+  }
+  let entry_text = val
+    .get("entryText")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .unwrap_or("赞助商")
+    .to_string();
+  let entry_badge = val
+    .get("entryBadge")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .unwrap_or("")
+    .to_string();
+  let title = val
+    .get("title")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .unwrap_or("赞助商")
+    .to_string();
+  let subtitle = val
+    .get("subtitle")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .unwrap_or("")
+    .to_string();
+
+  let now = now_ms_i64();
+  let mut items: Vec<SponsorItem> = val
+    .get("items")
+    .and_then(|v| v.as_array())
+    .map(|arr| {
+      arr
+        .iter()
+        .filter_map(|raw| serde_json::from_value::<SponsorItem>(raw.clone()).ok())
+        .filter(|it| {
+          it.enabled
+            && !it.name.trim().is_empty()
+            && is_safe_external_link_url(&it.link_url)
+            && (it.start_at_ms <= 0 || now >= it.start_at_ms)
+            && (it.end_at_ms <= 0 || now < it.end_at_ms)
+            && sponsor_matches_client(it)
+        })
+        .map(|mut it| {
+          if !it.logo_url.is_empty()
+            && !is_safe_data_image_url(&it.logo_url)
+            && !is_safe_http_url(&it.logo_url)
+          {
+            it.logo_url.clear();
+          }
+          if it.placements.is_empty() {
+            it.placements = default_placements();
+          }
+          it
+        })
+        .collect()
+    })
+    .unwrap_or_default();
+
+  items.sort_by(|a, b| b.featured.cmp(&a.featured).then_with(|| b.weight.cmp(&a.weight)));
+
+  let visibility = val
+    .get("visibility")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .unwrap_or("public")
+    .to_string();
+  let preview_mode = val
+    .get("previewMode")
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false);
+
+  SponsorsPayload {
+    enabled: !items.is_empty(),
+    visibility,
+    preview_mode,
+    entry_text,
+    entry_badge,
+    title,
+    subtitle,
+    items,
+    version,
+    updated_at_ms,
+  }
+}
+
+pub async fn fetch_sponsors(
+  fallback_url: Option<&str>,
+  token: Option<&str>,
+  force: bool,
+) -> SponsorsPayload {
+  let Some((base_url, is_official)) = resolve_welfare_base_url(fallback_url) else {
+    return SponsorsPayload::disabled();
+  };
+
+  let clean_token = resolve_same_origin_token(fallback_url, token, &base_url);
+  let cache_key = format!("{}|{}", base_url, token_fingerprint(clean_token));
+  let start_gen = SPONSORS_CACHE_GEN.load(Ordering::SeqCst);
+
+  let cache_lock = SPONSORS_CACHE
+    .get_or_init(|| async { Mutex::new(None) })
+    .await;
+
+  let prev_etag = {
+    let guard = cache_lock.lock().await;
+    if let Some(ref entry) = *guard {
+      if entry.cache_key == cache_key {
+        if !force && entry.fetched_at.elapsed() < Duration::from_secs(300) {
+          return filter_active_sponsors(entry.payload.clone());
+        }
+        Some(entry.etag.clone())
+      } else {
+        None
+      }
+    } else {
+      None
+    }
+  };
+
+  let Ok(client) = shared_http_client() else {
+    return SponsorsPayload::disabled();
+  };
+  let url = format!("{base_url}/v1/sponsors/latest");
+  let mut req = client.get(&url).timeout(Duration::from_secs(6));
+  if let Some(tok) = clean_token {
+    req = req.bearer_auth(tok);
+  }
+  if !force {
+    if let Some(etag) = prev_etag.as_deref().filter(|s| !s.is_empty()) {
+      req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+  }
+
+  let resp = match req.send().await {
+    Ok(r) => r,
+    Err(_) => return SponsorsPayload::disabled(),
+  };
+
+  if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+    let mut guard = cache_lock.lock().await;
+    if SPONSORS_CACHE_GEN.load(Ordering::SeqCst) == start_gen {
+      if let Some(ref mut entry) = *guard {
+        if entry.cache_key == cache_key {
+          entry.fetched_at = Instant::now();
+          entry.payload = filter_active_sponsors(entry.payload.clone());
+          return entry.payload.clone();
+        }
+      }
+    }
+    return SponsorsPayload::disabled();
+  }
+
+  if !resp.status().is_success() {
+    return SponsorsPayload::disabled();
+  }
+
+  let etag = resp
+    .headers()
+    .get(reqwest::header::ETAG)
+    .and_then(|v| v.to_str().ok())
+    .unwrap_or("")
+    .to_string();
+
+  let Ok(body) = resp.json::<Value>().await else {
+    return SponsorsPayload::disabled();
+  };
+
+  let version = body.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+  let updated_at_ms = body.get("updatedAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
+  let raw_payload = body.get("rawPayload").and_then(|v| v.as_str()).unwrap_or("");
+  let signature = body.get("signature").and_then(|v| v.as_str()).unwrap_or("");
+
+  let require_sig = is_official && !PRO_PUBLIC_KEY_B64.trim().is_empty();
+  let sponsors_val = if require_sig {
+    if version <= 0 || verify_sponsors_signature(version, raw_payload, signature).is_err() {
+      return SponsorsPayload::disabled();
+    }
+    match serde_json::from_str::<Value>(raw_payload) {
+      Ok(v) => v,
+      Err(_) => return SponsorsPayload::disabled(),
+    }
+  } else {
+    body.get("sponsors").cloned().unwrap_or_else(|| json!({}))
+  };
+
+  let mut payload = sanitize_sponsors(&sponsors_val, version, updated_at_ms);
+  for item in &mut payload.items {
+    if !item.logo_url.is_empty() && !is_safe_data_image_url(&item.logo_url) {
+      item.logo_url = inline_sponsor_logo_if_remote(&item.logo_url).await;
+    }
+  }
+  let mut guard = cache_lock.lock().await;
+  if SPONSORS_CACHE_GEN.load(Ordering::SeqCst) == start_gen {
+    *guard = Some(SponsorsCacheEntry {
+      cache_key,
+      etag,
+      fetched_at: Instant::now(),
+      payload: payload.clone(),
+    });
+  }
+  payload
+}
+
+pub async fn invalidate_sponsors_cache() {
+  SPONSORS_CACHE_GEN.fetch_add(1, Ordering::SeqCst);
+  if let Some(lock) = SPONSORS_CACHE.get() {
+    let mut guard = lock.lock().await;
+    *guard = None;
+  }
+}
+
+pub async fn invalidate_lottery_cache() {
+  LOTTERY_CACHE_GEN.fetch_add(1, Ordering::SeqCst);
+  if let Some(lock) = LOTTERY_CACHE.get() {
+    let mut guard = lock.lock().await;
+    *guard = None;
+  }
+}
+
+pub async fn invalidate_all_welfare_caches() {
+  invalidate_sponsors_cache().await;
+  invalidate_lottery_cache().await;
+}
+
+pub async fn fetch_current_lottery(
+  fallback_url: Option<&str>,
+  token: Option<&str>,
+  force: bool,
+) -> LotteryCurrentPayload {
+  let Some((base_url, _)) = resolve_welfare_base_url(fallback_url) else {
+    return LotteryCurrentPayload::empty();
+  };
+
+  let clean_token = resolve_same_origin_token(fallback_url, token, &base_url);
+  let cache_key = format!("{}|{}", base_url, token_fingerprint(clean_token));
+  let start_gen = LOTTERY_CACHE_GEN.load(Ordering::SeqCst);
+
+  let cache_lock = LOTTERY_CACHE
+    .get_or_init(|| async { Mutex::new(None) })
+    .await;
+
+  if !force {
+    let guard = cache_lock.lock().await;
+    if let Some(ref entry) = *guard {
+      if entry.cache_key == cache_key && entry.fetched_at.elapsed() < Duration::from_secs(60) {
+        return entry.payload.clone();
+      }
+    }
+  }
+
+  let Ok(client) = shared_http_client() else {
+    return LotteryCurrentPayload::empty();
+  };
+  let url = format!("{base_url}/v1/lottery/current");
+  let mut req = client.get(&url).timeout(Duration::from_secs(6));
+  if let Some(tok) = clean_token {
+    req = req.bearer_auth(tok);
+  }
+
+  let resp = match req.send().await {
+    Ok(r) => r,
+    Err(_) => return LotteryCurrentPayload::empty(),
+  };
+  if !resp.status().is_success() {
+    return LotteryCurrentPayload::empty();
+  }
+  let Ok(body) = resp.json::<Value>().await else {
+    return LotteryCurrentPayload::empty();
+  };
+
+  let mut round = body
+    .get("round")
+    .filter(|v| !v.is_null())
+    .and_then(|v| serde_json::from_value::<LotteryRound>(v.clone()).ok());
+  if let Some(ref mut r) = round {
+    for p in &mut r.prizes {
+      if !p.link_url.is_empty() && !is_safe_external_link_url(&p.link_url) {
+        p.link_url.clear();
+      }
+    }
+  }
+  let mut my_win = body
+    .get("myWin")
+    .filter(|v| !v.is_null())
+    .and_then(|v| serde_json::from_value::<LotteryWinItem>(v.clone()).ok());
+  if let Some(ref mut w) = my_win {
+    if !w.link_url.is_empty() && !is_safe_external_link_url(&w.link_url) {
+      w.link_url.clear();
+    }
+  }
+  let mut my_wins: Vec<LotteryWinItem> = body
+    .get("myWins")
+    .and_then(|v| serde_json::from_value::<Vec<LotteryWinItem>>(v.clone()).ok())
+    .unwrap_or_default();
+  if my_wins.is_empty() {
+    if let Some(ref w) = my_win {
+      my_wins.push(w.clone());
+    }
+  }
+  for w in &mut my_wins {
+    if !w.link_url.is_empty() && !is_safe_external_link_url(&w.link_url) {
+      w.link_url.clear();
+    }
+  }
+  let winners: Vec<LotteryPublicWinner> = body
+    .get("winners")
+    .and_then(|v| serde_json::from_value::<Vec<LotteryPublicWinner>>(v.clone()).ok())
+    .unwrap_or_default();
+
+  let unclaimed_count = body
+    .get("unclaimedCount")
+    .and_then(|v| v.as_i64())
+    .unwrap_or_else(|| {
+      my_wins
+        .iter()
+        .filter(|w| w.status == "issued")
+        .count() as i64
+    });
+
+  let payload = LotteryCurrentPayload {
+    logged_in: body
+      .get("loggedIn")
+      .and_then(|v| v.as_bool())
+      .unwrap_or(clean_token.is_some()),
+    preview_mode: body
+      .get("previewMode")
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false),
+    need_email_bind: body
+      .get("needEmailBind")
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false),
+    unclaimed_count,
+    round,
+    joined: body.get("joined").and_then(|v| v.as_bool()).unwrap_or(false),
+    eligible: body.get("eligible").and_then(|v| v.as_bool()).unwrap_or(false),
+    ineligible_reason: body
+      .get("ineligibleReason")
+      .and_then(|v| v.as_str())
+      .unwrap_or("")
+      .to_string(),
+    my_win,
+    my_wins,
+    winners,
+  };
+
+  let mut guard = cache_lock.lock().await;
+  if LOTTERY_CACHE_GEN.load(Ordering::SeqCst) == start_gen {
+    *guard = Some(LotteryCacheEntry {
+      cache_key,
+      fetched_at: Instant::now(),
+      payload: payload.clone(),
+    });
+  }
+  payload
+}
+
+pub async fn fetch_my_wins(
+  fallback_url: Option<&str>,
+  token: Option<&str>,
+) -> MyWinsPayload {
+  let Some((base_url, _)) = resolve_welfare_base_url(fallback_url) else {
+    return MyWinsPayload::empty();
+  };
+  let Some(tok) = resolve_same_origin_token(fallback_url, token, &base_url) else {
+    return MyWinsPayload::empty();
+  };
+  let Ok(client) = shared_http_client() else {
+    return MyWinsPayload::empty();
+  };
+  let url = format!("{base_url}/v1/lottery/my-wins");
+  let resp = match client
+    .get(&url)
+    .timeout(Duration::from_secs(8))
+    .bearer_auth(tok)
+    .send()
+    .await
+  {
+    Ok(r) => r,
+    Err(_) => return MyWinsPayload::empty(),
+  };
+  if !resp.status().is_success() {
+    return MyWinsPayload::empty();
+  }
+  let Ok(body) = resp.json::<Value>().await else {
+    return MyWinsPayload::empty();
+  };
+  let mut items: Vec<LotteryWinItem> = body
+    .get("items")
+    .and_then(|v| serde_json::from_value::<Vec<LotteryWinItem>>(v.clone()).ok())
+    .unwrap_or_default();
+  for w in &mut items {
+    if !w.link_url.is_empty() && !is_safe_external_link_url(&w.link_url) {
+      w.link_url.clear();
+    }
+  }
+  let unclaimed_count = body
+    .get("unclaimedCount")
+    .and_then(|v| v.as_i64())
+    .unwrap_or_else(|| items.iter().filter(|w| w.status == "issued").count() as i64);
+  MyWinsPayload {
+    logged_in: true,
+    unclaimed_count,
+    items,
+  }
+}
+
+pub async fn claim_lottery_win(
+  base_url: &str,
+  token: &str,
+  win_id: &str,
+) -> Result<LotteryWinItem, String> {
+  let clean_base = is_allowed_server_base(base_url)
+    .ok_or_else(|| "服务端地址无效".to_string())?;
+  let clean_id = win_id.trim();
+  if clean_id.is_empty()
+    || clean_id.len() > 128
+    || !clean_id
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+  {
+    return Err("中奖记录 ID 无效".to_string());
+  }
+  let client = shared_http_client()?;
+  let url = format!("{clean_base}/v1/lottery/wins/{clean_id}/claim");
+  let resp = client
+    .post(&url)
+    .timeout(Duration::from_secs(10))
+    .bearer_auth(token.trim())
+    .send()
+    .await
+    .map_err(|e| format!("领取奖品失败: {e}"))?;
+  let status = resp.status();
+  let text = resp.text().await.unwrap_or_default();
+  if !status.is_success() {
+    return Err(extract_api_error(status, &text));
+  }
+  let val: Value = serde_json::from_str(&text)
+    .map_err(|_| "领奖响应解析失败".to_string())?;
+  invalidate_lottery_cache().await;
+  let win_val = val
+    .get("win")
+    .cloned()
+    .ok_or_else(|| "领奖响应缺少奖品信息".to_string())?;
+  let mut win: LotteryWinItem = serde_json::from_value(win_val)
+    .map_err(|_| "奖品数据解析失败".to_string())?;
+  if !win.link_url.is_empty() && !is_safe_external_link_url(&win.link_url) {
+    win.link_url.clear();
+  }
+  Ok(win)
+}
+
+fn extract_api_error(status: reqwest::StatusCode, body: &str) -> String {
+  if let Ok(val) = serde_json::from_str::<Value>(body) {
+    if let Some(msg) = val
+      .get("message")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      return msg.to_string();
+    }
+  }
+  format!("请求失败 ({})", status.as_u16())
+}
+
+pub async fn join_lottery(
+  base_url: &str,
+  token: &str,
+  round_id: Option<String>,
+) -> Result<LotteryJoinResult, String> {
+  let clean_base = is_allowed_server_base(base_url)
+    .ok_or_else(|| "服务端地址无效".to_string())?;
+  let client = shared_http_client()?;
+  let url = format!("{clean_base}/v1/lottery/join");
+  let resp = client
+    .post(&url)
+    .timeout(Duration::from_secs(10))
+    .bearer_auth(token.trim())
+    .json(&json!({ "roundId": round_id }))
+    .send()
+    .await
+    .map_err(|e| format!("报名请求失败: {e}"))?;
+  let status = resp.status();
+  let text = resp.text().await.unwrap_or_default();
+  if !status.is_success() {
+    return Err(extract_api_error(status, &text));
+  }
+  let val: Value = serde_json::from_str(&text)
+    .map_err(|_| "报名响应解析失败".to_string())?;
+  invalidate_lottery_cache().await;
+  Ok(LotteryJoinResult {
+    round_id: val
+      .get("roundId")
+      .and_then(|v| v.as_str())
+      .unwrap_or("")
+      .to_string(),
+    joined: val.get("joined").and_then(|v| v.as_bool()).unwrap_or(true),
+    already_joined: val
+      .get("alreadyJoined")
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false),
+    entry_count: val.get("entryCount").and_then(|v| v.as_i64()).unwrap_or(0),
+  })
+}
+
+pub async fn send_account_email_code(
+  base_url: &str,
+  token: &str,
+  email: &str,
+) -> Result<String, String> {
+  let clean_base = is_allowed_server_base(base_url)
+    .ok_or_else(|| "服务端地址无效".to_string())?;
+  let clean_email = email.trim();
+  if clean_email.is_empty() {
+    return Err("请输入邮箱地址".to_string());
+  }
+  let client = shared_http_client()?;
+  let url = format!("{clean_base}/v1/auth/email/send-code");
+  let resp = client
+    .post(&url)
+    .timeout(Duration::from_secs(15))
+    .bearer_auth(token.trim())
+    .json(&json!({ "email": clean_email }))
+    .send()
+    .await
+    .map_err(|e| format!("发送验证码失败: {e}"))?;
+  let status = resp.status();
+  let text = resp.text().await.unwrap_or_default();
+  if !status.is_success() {
+    return Err(extract_api_error(status, &text));
+  }
+  let msg = serde_json::from_str::<Value>(&text)
+    .ok()
+    .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(ToString::to_string))
+    .unwrap_or_else(|| "验证码已发送到你的邮箱".to_string());
+  Ok(msg)
+}
+
+pub async fn bind_account_email(
+  base_url: &str,
+  token: &str,
+  email: &str,
+  code: &str,
+) -> Result<String, String> {
+  let clean_base = is_allowed_server_base(base_url)
+    .ok_or_else(|| "服务端地址无效".to_string())?;
+  let clean_email = email.trim();
+  let clean_code = code.trim();
+  if clean_email.is_empty() || clean_code.is_empty() {
+    return Err("请填写邮箱和验证码".to_string());
+  }
+  let client = shared_http_client()?;
+  let url = format!("{clean_base}/v1/auth/email/bind");
+  let resp = client
+    .post(&url)
+    .timeout(Duration::from_secs(12))
+    .bearer_auth(token.trim())
+    .json(&json!({ "email": clean_email, "code": clean_code }))
+    .send()
+    .await
+    .map_err(|e| format!("绑定邮箱失败: {e}"))?;
+  let status = resp.status();
+  let text = resp.text().await.unwrap_or_default();
+  if !status.is_success() {
+    return Err(extract_api_error(status, &text));
+  }
+  invalidate_lottery_cache().await;
+  Ok("邮箱绑定成功".to_string())
+}

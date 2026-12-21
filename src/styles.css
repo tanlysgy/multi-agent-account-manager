@@ -377,7 +377,8 @@ body,
 }
 
 .ghost-icon-btn.spinning svg,
-.action-icon-btn.spinning svg {
+.action-icon-btn.spinning svg,
+.glass-icon-pill.spinning svg {
   animation: icon-spin 0.65s linear infinite;
 }
 
@@ -4314,6 +4315,43 @@ body,
   gap: 6px;
 }
 
+.muse-choice-list {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.muse-choice-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 9px 15px;
+  border-radius: 13px;
+  border: 1.5px dashed var(--border-strong, rgba(15, 23, 42, 0.28));
+  background: var(--panel-bg, rgba(255, 255, 255, 0.72));
+  color: var(--text-main);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+}
+
+.muse-choice-btn:hover {
+  border-style: solid;
+  border-color: var(--accent, #2563eb);
+  background: var(--hover-bg, rgba(37, 99, 235, 0.08));
+  transform: translateY(-1px);
+}
+
+.muse-choice-btn:active {
+  transform: translateY(0);
+}
+
 .direct-attach-btn {
   width: 38px;
   height: 38px;
@@ -4840,6 +4878,17 @@ body,
   background: rgba(245, 158, 11, 0.14);
   border-color: rgba(251, 191, 36, 0.32);
   color: #fcd34d;
+}
+
+:root[data-theme="dark"] .muse-choice-btn {
+  border-color: rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-main);
+}
+
+:root[data-theme="dark"] .muse-choice-btn:hover {
+  border-color: var(--accent, #60a5fa);
+  background: rgba(96, 165, 250, 0.14);
 }
 
 .knowledge-btn {
@@ -6425,6 +6474,18 @@ body,
 .proxy-pool-modal {
   max-height: 86vh;
   overflow-y: auto;
+}
+
+.proxy-pool-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.proxy-pool-modal-head .modal-title {
+  margin-bottom: 0;
 }
 
 .pool-tabs-row {
@@ -13252,6 +13313,54 @@ body.wx-col-resizing * {
   color: var(--wx-text);
 }
 
+.glass-icon-pill.computer-control-pill {
+  position: relative;
+  color: #2563eb;
+  border-color: rgba(37, 99, 235, 0.34);
+  background: rgba(37, 99, 235, 0.08);
+}
+
+.glass-icon-pill.computer-control-pill:hover,
+.glass-icon-pill.computer-control-pill.active {
+  color: #1d4ed8;
+  border-color: rgba(37, 99, 235, 0.55);
+  background: rgba(37, 99, 235, 0.14);
+}
+
+:root[data-theme="dark"] .glass-icon-pill.computer-control-pill {
+  color: #60a5fa;
+  border-color: rgba(96, 165, 250, 0.38);
+  background: rgba(59, 130, 246, 0.14);
+}
+
+.glass-icon-pill.computer-control-pill .computer-control-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 0 1.5px var(--wx-card-bg);
+}
+
+.glass-icon-pill.computer-control-pill .computer-control-count {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #fff;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
+  box-shadow: 0 0 0 1.5px var(--wx-card-bg);
+}
+
 .glass-split-stage {
   flex: 1;
   min-width: 0;
@@ -15447,4 +15556,774 @@ body.wx-split-dragging {
   justify-content: space-between;
   gap: 8px;
   font-size: 12px;
+}
+
+.lg-topbar-chip.sponsors-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: rgba(245, 158, 11, 0.1);
+  border-color: rgba(245, 158, 11, 0.28);
+  color: #b45309;
+  font-weight: 600;
+}
+
+:root[data-theme="dark"] .lg-topbar-chip.sponsors-chip {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(251, 191, 36, 0.28);
+  color: #fbbf24;
+}
+
+.lg-topbar-chip.sponsors-chip:hover,
+.lg-topbar-chip.sponsors-chip.active {
+  background: #d97706;
+  border-color: #d97706;
+  color: #ffffff;
+}
+
+.lg-topbar-chip.sponsors-chip:hover .welfare-entry-badge,
+.lg-topbar-chip.sponsors-chip.active .welfare-entry-badge {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.lg-topbar-chip.welfare-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--primary-soft);
+  border-color: rgba(0, 100, 224, 0.24);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.lg-topbar-chip.welfare-chip:hover,
+.lg-topbar-chip.welfare-chip.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+}
+
+.lg-topbar-chip.welfare-chip:hover .welfare-entry-badge,
+.lg-topbar-chip.welfare-chip.active .welfare-entry-badge {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.welfare-entry-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+  background: var(--primary);
+  color: #ffffff;
+  flex-shrink: 0;
+}
+
+.welfare-entry-badge.live {
+  background: #e11d48;
+}
+
+.welfare-entry-badge.win {
+  background: #059669;
+}
+
+.welfare-entry-badge.accent {
+  background: var(--primary);
+}
+
+.wx-desktop > .inline-modal .welfare-modal-card {
+  width: min(620px, calc(100vw - 48px));
+}
+
+.welfare-modal-scroll {
+  max-height: min(58vh, 470px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 2px;
+}
+
+.welfare-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.welfare-tab {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--stage-bg);
+  color: var(--text-sub);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 5px 12px;
+  border-radius: 9px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.welfare-tab.active {
+  background: var(--primary-soft);
+  border-color: rgba(0, 100, 224, 0.28);
+  color: var(--primary);
+}
+
+.welfare-cat-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.welfare-cat-chip {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--list-bg);
+  color: var(--text-sub);
+  font-family: inherit;
+  font-size: 11.5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.welfare-cat-chip.active {
+  background: var(--text-main);
+  border-color: var(--text-main);
+  color: var(--list-bg);
+}
+
+.welfare-sponsor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.welfare-sponsor-list.is-compact {
+  gap: 7px;
+  max-height: 230px;
+  overflow-y: auto;
+}
+
+.welfare-sponsor-card {
+  background: var(--stage-bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.welfare-sponsor-list.is-compact .welfare-sponsor-card {
+  padding: 9px 10px;
+  gap: 6px;
+  background: var(--list-bg);
+}
+
+.welfare-sponsor-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.welfare-sponsor-logo {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #0064e0, #2563eb);
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.welfare-sponsor-logo-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.welfare-sponsor-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.welfare-sponsor-name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.welfare-sponsor-name {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--text-main);
+}
+
+.welfare-sponsor-cat {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--list-bg);
+  border: 1px solid var(--border);
+  color: var(--text-sub);
+}
+
+.welfare-sponsor-tagline {
+  font-size: 12px;
+  color: var(--text-sub);
+  margin-top: 2px;
+  line-height: 1.45;
+}
+
+.welfare-perk-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.welfare-perk-tag {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.welfare-sponsor-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+.welfare-coupon-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  background: var(--list-bg);
+  border: 1px dashed var(--border-strong);
+  font-size: 11.5px;
+}
+
+.welfare-coupon-label {
+  color: var(--text-muted);
+}
+
+.welfare-coupon-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 650;
+  color: var(--text-main);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.welfare-lottery-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.welfare-lottery-card {
+  background: var(--stage-bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.welfare-lottery-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.welfare-lottery-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.welfare-status-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.welfare-status-tag.open {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+}
+
+.welfare-status-tag.warn {
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+}
+
+.welfare-status-tag.drawn {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.welfare-lottery-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--text-sub);
+  font-variant-numeric: tabular-nums;
+}
+
+.welfare-prize-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 7px;
+}
+
+.welfare-prize-item {
+  background: var(--list-bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 10px;
+}
+
+.welfare-prize-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.welfare-prize-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.welfare-cta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.welfare-ok-text {
+  font-size: 12px;
+  font-weight: 600;
+  color: #059669;
+}
+
+.welfare-warn-text {
+  font-size: 12px;
+  font-weight: 500;
+  color: #b45309;
+}
+
+.welfare-email-box {
+  background: var(--list-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.welfare-email-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.welfare-wins-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.welfare-section-label {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text-sub);
+}
+
+.welfare-win-card {
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  border-radius: 11px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.welfare-win-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.welfare-win-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #059669;
+}
+
+.welfare-win-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.welfare-win-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.welfare-winners-box {
+  background: var(--stage-bg);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.welfare-winners-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 6px;
+}
+
+.welfare-winner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--list-bg);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+}
+
+.welfare-winner-user {
+  color: var(--text-main);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.welfare-winner-prize {
+  color: var(--primary);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.welfare-sponsor-card.is-featured {
+  border-color: color-mix(in srgb, var(--primary) 42%, var(--border));
+  background: linear-gradient(135deg, color-mix(in srgb, var(--primary) 8%, var(--stage-bg)), var(--stage-bg));
+}
+
+.welfare-sponsor-badge {
+  font-size: 10.5px;
+  font-weight: 650;
+  padding: 1px 6px;
+  border-radius: 999px;
+  line-height: 1.4;
+}
+
+.welfare-sponsor-badge.tone-accent {
+  background: rgba(99, 102, 241, 0.14);
+  color: #6366f1;
+}
+
+.welfare-sponsor-badge.tone-hot {
+  background: rgba(239, 68, 68, 0.14);
+  color: #ef4444;
+}
+
+.welfare-sponsor-badge.tone-new {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+}
+
+.welfare-sponsor-badge.tone-preview {
+  background: rgba(245, 158, 11, 0.16);
+  color: #d97706;
+}
+
+.welfare-preview-pill {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: middle;
+  background: rgba(245, 158, 11, 0.16);
+  color: #d97706;
+}
+
+:root[data-theme="dark"] .welfare-sponsor-badge.tone-preview,
+:root[data-theme="dark"] .welfare-preview-pill {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fbbf24;
+}
+
+.welfare-coupon-note {
+  font-size: 11px;
+  color: var(--text-sub);
+}
+
+.welfare-disclaimer {
+  margin-top: 8px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--text-sub);
+  opacity: 0.78;
+}
+
+.welfare-tab-count {
+  font-size: 11px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--border);
+  color: var(--text-sub);
+}
+
+.welfare-status-tag.live {
+  background: rgba(239, 68, 68, 0.14);
+  color: #ef4444;
+}
+
+.welfare-win-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.welfare-win-submeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--text-sub);
+}
+
+.welfare-win-claim-banner,
+.welfare-win-pending-box,
+.welfare-win-detail-box {
+  background: var(--list-bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.welfare-win-claim-banner {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-color: rgba(16, 185, 129, 0.32);
+}
+
+.welfare-win-meta-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.welfare-win-kv-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.welfare-win-k {
+  font-size: 11.5px;
+  color: var(--text-sub);
+  flex-shrink: 0;
+  min-width: 34px;
+}
+
+.welfare-win-v {
+  color: var(--text-main);
+}
+
+.welfare-secret-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.welfare-secret-val {
+  flex: 1;
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: var(--stage-bg);
+  border: 1px solid var(--border);
+  color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.welfare-secret-val.is-open {
+  word-break: break-all;
+  white-space: normal;
+}
+
+.welfare-win-note {
+  font-size: 11.5px;
+  color: var(--text-sub);
+  padding-top: 2px;
+}
+
+.welfare-wins-empty {
+  padding: 28px 16px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.welfare-wins-empty-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text-main);
+}
+
+.account-wins-bar {
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+
+.pool-source-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pool-ip-sponsor-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--primary-soft);
+  border-color: rgba(0, 100, 224, 0.28);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.pool-ip-sponsor-btn:hover,
+.pool-ip-sponsor-btn.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+}
+
+.pool-ip-sponsor-btn:hover .welfare-entry-badge,
+.pool-ip-sponsor-btn.active .welfare-entry-badge {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.pool-ip-sponsor-panel {
+  margin-top: 8px;
+  margin-bottom: 4px;
+  padding: 9px 10px;
+  border-radius: 11px;
+  background: var(--stage-bg);
+  border: 1px solid rgba(0, 100, 224, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.pool-ip-sponsor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pool-ip-sponsor-title {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text-main);
+}
+
+:root[data-theme="dark"] .welfare-sponsor-card,
+:root[data-theme="dark"] .welfare-lottery-card,
+:root[data-theme="dark"] .welfare-winners-box,
+:root[data-theme="dark"] .pool-ip-sponsor-panel {
+  background: #121a2a;
+  border-color: var(--border-strong);
+}
+
+:root[data-theme="dark"] .welfare-sponsor-list.is-compact .welfare-sponsor-card,
+:root[data-theme="dark"] .welfare-coupon-box,
+:root[data-theme="dark"] .welfare-prize-item,
+:root[data-theme="dark"] .welfare-email-box,
+:root[data-theme="dark"] .welfare-winner-row,
+:root[data-theme="dark"] .welfare-sponsor-cat {
+  background: #182236;
+  border-color: var(--border-strong);
+}
+
+:root[data-theme="dark"] .welfare-status-tag.open,
+:root[data-theme="dark"] .welfare-ok-text,
+:root[data-theme="dark"] .welfare-win-title {
+  color: #34d399;
+}
+
+:root[data-theme="dark"] .welfare-status-tag.warn,
+:root[data-theme="dark"] .welfare-warn-text {
+  color: #fbbf24;
 }

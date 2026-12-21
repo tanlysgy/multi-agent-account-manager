@@ -1098,6 +1098,7 @@ pub struct SessionManager {
   last_pushed_mutation_version: AtomicU64,
   auth_sync_push_seq: AtomicU64,
   last_resume_pull_ms: AtomicU64,
+  last_events_resume_pull_ms: AtomicU64,
   webdav_sync_lock: tokio::sync::Mutex<()>,
   #[cfg(desktop)]
   download_counter: AtomicU64,
@@ -1121,6 +1122,7 @@ pub struct SessionManager {
   cue_listeners: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
   pub(crate) cue_account_turn_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
   group_cue_watchers: std::sync::Mutex<HashMap<(String, String), tokio::sync::watch::Sender<bool>>>,
+  group_muse_watchers: std::sync::Mutex<HashMap<(String, String), tokio::sync::watch::Sender<bool>>>,
   dot_followup_watchers: std::sync::Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>,
   group_webview_interactions:
     std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<(String, Option<String>)>>>,
@@ -1276,6 +1278,7 @@ impl SessionManager {
       last_pushed_mutation_version: AtomicU64::new(0),
       auth_sync_push_seq: AtomicU64::new(0),
       last_resume_pull_ms: AtomicU64::new(0),
+      last_events_resume_pull_ms: AtomicU64::new(0),
       webdav_sync_lock: tokio::sync::Mutex::new(()),
       #[cfg(desktop)]
       download_counter: AtomicU64::new(1),
@@ -1298,6 +1301,7 @@ impl SessionManager {
       cue_listeners: std::sync::Mutex::new(HashMap::new()),
       cue_account_turn_locks: std::sync::Mutex::new(HashMap::new()),
       group_cue_watchers: std::sync::Mutex::new(HashMap::new()),
+      group_muse_watchers: std::sync::Mutex::new(HashMap::new()),
       dot_followup_watchers: std::sync::Mutex::new(HashMap::new()),
       group_webview_interactions: std::sync::Mutex::new(HashMap::new()),
       remote_tool_waiters: std::sync::Mutex::new(HashMap::new()),
@@ -1351,8 +1355,8 @@ impl SessionManager {
         desktop_top_offset: DESKTOP_WEBVIEW_TOP_OFFSET,
         desktop_right_inset: 0.0,
         desktop_bottom_inset: 0.0,
-        desktop_css_zoom_x: 1.0,
-        desktop_css_zoom_y: 1.0,
+        desktop_css_zoom_x: (initial_ui_zoom as f64) / 100.0,
+        desktop_css_zoom_y: (initial_ui_zoom as f64) / 100.0,
         #[cfg(desktop)]
         desktop_extra_webviews: Vec::new(),
         #[cfg(desktop)]
@@ -3779,8 +3783,8 @@ impl SessionManager {
       (phys_size.height as f64) / scale,
     );
 
-    let zoom_x = locked.desktop_css_zoom_x.clamp(0.5, 3.0);
-    let zoom_y = locked.desktop_css_zoom_y.clamp(0.5, 3.0);
+    let zoom_x = locked.desktop_css_zoom_x.clamp(0.7, 1.6);
+    let zoom_y = locked.desktop_css_zoom_y.clamp(0.7, 1.6);
     let left_pane_w = (locked.desktop_left_pane_width * zoom_x).clamp(0.0, (win_w - 240.0).max(0.0));
     let top_offset_w = (locked.desktop_top_offset * zoom_y).clamp(0.0, (win_h - 120.0).max(0.0));
     let left_phys = ((left_pane_w * scale).round().max(0.0) as u32).min(phys_size.width);

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-send-account-email-code"
+description = "Enables the send_account_email_code command without any pre-configured scope."
+commands.allow = ["send_account_email_code"]
+
+[[permission]]
+identifier = "deny-send-account-email-code"
+description = "Denies the send_account_email_code command without any pre-configured scope."
+commands.deny = ["send_account_email_code"]

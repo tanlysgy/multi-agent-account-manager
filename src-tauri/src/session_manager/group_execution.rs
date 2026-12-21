@@ -472,6 +472,7 @@ impl SessionManager {
           },
         }
       } else {
+        self.cancel_group_muse_watcher(&base_key.uuid, group_id);
         let muse_group_title = format!("叠号群聊 · {group_name}");
         Box::pin(self.send_muse_group_protocol_with_tracking(
           &base_key,
@@ -591,6 +592,7 @@ impl SessionManager {
             &cookie_header,
           )
           .await;
+        let cached_media_count = cached_media.len();
         if !cached_media.is_empty() {
           self
             .update_group_message_media(app, group_id, msg_id, cached_media)
@@ -633,6 +635,39 @@ impl SessionManager {
           tauri::async_runtime::spawn(async move {
             let _ = mgr_q.refresh_cue_account_status(&app_q, &uuid_q).await;
           });
+        } else if member_key.provider_id.is_muse() {
+          if crate::desktop_tools::parse_desktop_action_blocks(&clean_text).is_empty() {
+            let muse_sid = reply_thread_url
+              .as_deref()
+              .or(bound_thread_url.as_deref())
+              .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url);
+            let is_choice_card = clean_text.contains("[[muse_options]]")
+              || crate::protocol_muse::muse_text_asks_user_choice(&clean_text);
+            if let Some(sid) = muse_sid {
+              if !is_choice_card {
+                let wants_async = crate::protocol_muse::muse_text_promises_async_media(&clean_text)
+                  || (cached_media_count == 0
+                    && (crate::protocol_muse::muse_text_mentions_media_kind(raw_user_content)
+                      .is_some()
+                      || crate::protocol_muse::muse_text_mentions_media_kind(&clean_text)
+                        .is_some()));
+                let max_watch_secs = if wants_async { 720 } else { 180 };
+                self.spawn_group_muse_followup_watcher(
+                  app,
+                  group_id.to_string(),
+                  base_key.uuid.clone(),
+                  msg_id.to_string(),
+                  sid,
+                  clean_text.clone(),
+                  cached_media_count,
+                  None,
+                  max_watch_secs,
+                  proxy_url.clone(),
+                  cookie_header.clone(),
+                );
+              }
+            }
+          }
         } else if member_key.provider_id.is_dot() && !await_dispatch {
           if let Some(dmeta) = dot_followup_meta {
             if crate::desktop_tools::parse_desktop_action_blocks(&clean_text).is_empty() {
@@ -2860,6 +2895,7 @@ impl SessionManager {
     #[cfg(not(desktop))]
     let _ = desktop_approval_ids;
     self.cancel_group_cue_watchers_for_group(&group_id);
+    self.cancel_group_muse_watchers_for_group(&group_id);
     self.cancel_group_dot_watchers_for_group(&group_id);
     self.emit_snapshot(app, &snap);
     Ok(snap)

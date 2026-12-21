@@ -27,6 +27,22 @@ internal object AndroidDownloads {
         val inGallery: Boolean = false,
     )
 
+    private fun normalizeMimeType(filename: String, mimeType: String): String {
+        val clean = mimeType.substringBefore(';').trim().lowercase()
+        if (clean == "image/jpg") return "image/jpeg"
+        if (clean.isNotEmpty() && clean != "application/octet-stream") return clean
+        return when (filename.substringAfterLast('.', "").lowercase()) {
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "heic" -> "image/heic"
+            "heif" -> "image/heif"
+            "bmp" -> "image/bmp"
+            else -> clean.ifEmpty { "application/octet-stream" }
+        }
+    }
+
     private fun isGalleryImageMime(mimeType: String): Boolean {
         val clean = mimeType.substringBefore(';').trim().lowercase()
         return clean.startsWith("image/") &&
@@ -40,14 +56,15 @@ internal object AndroidDownloads {
             filename.none { it == '/' || it == '\\' || it.isISOControl() }) {
             AccountSessionLanguage.text("无效的文件名", "Invalid filename")
         }
-        val saveToGallery = isGalleryImageMime(mimeType)
+        val effectiveMime = normalizeMimeType(filename, mimeType)
+        val saveToGallery = isGalleryImageMime(effectiveMime)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             var usedGallery = false
             val uri = if (saveToGallery) {
                 val imgValues = ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, filename)
-                    put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+                    put(MediaStore.Images.Media.MIME_TYPE, effectiveMime)
                     put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Diehao/")
                     put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
@@ -65,7 +82,7 @@ internal object AndroidDownloads {
             } ?: run {
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, filename)
-                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                    put(MediaStore.Downloads.MIME_TYPE, effectiveMime)
                     put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/")
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
@@ -88,7 +105,7 @@ internal object AndroidDownloads {
                         if (cursor.moveToFirst()) cursor.getString(0) else null
                     }
                 }.getOrNull()?.takeIf { it.isNotBlank() } ?: filename
-                return Saved(actualName, mimeType, uri, publicDownloads = true, inGallery = usedGallery)
+                return Saved(actualName, effectiveMime, uri, publicDownloads = true, inGallery = usedGallery)
             } catch (error: Throwable) {
                 runCatching { resolver.delete(uri, null, null) }
                 throw error
@@ -122,11 +139,11 @@ internal object AndroidDownloads {
             throw error
         }
         if (publicDownloads) {
-            MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), arrayOf(mimeType), null)
+            MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), arrayOf(effectiveMime), null)
         }
         val uri = runCatching {
             FileProvider.getUriForFile(context, "${context.packageName}.downloadprovider", file)
         }.getOrNull()
-        return Saved(file.name, mimeType, uri, publicDownloads, directory, inGallery = usedGallery)
+        return Saved(file.name, effectiveMime, uri, publicDownloads, directory, inGallery = usedGallery)
     }
 }

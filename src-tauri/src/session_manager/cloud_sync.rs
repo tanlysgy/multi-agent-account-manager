@@ -2428,6 +2428,38 @@ impl SessionManager {
     cooldown_ms: u64,
   ) {
     let now = now_ms();
+    let prev_ev = self.last_events_resume_pull_ms.load(Ordering::SeqCst);
+    let should_pull_events = now.saturating_sub(prev_ev) >= 3_000
+      && self
+        .last_events_resume_pull_ms
+        .compare_exchange(prev_ev, now, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok();
+    if should_pull_events {
+      let mgr = Arc::clone(self);
+      let app_handle = app.clone();
+      tauri::async_runtime::spawn(async move {
+        let cfg = {
+          let locked = mgr.inner.lock().await;
+          if !locked.conflicts.is_empty() {
+            return;
+          }
+          locked.store.settings.webdav.clone()
+        };
+        let is_self_hosted_ready = cfg.provider == CloudSyncProvider::SelfHosted
+          && !cfg.url.trim().is_empty()
+          && !cfg.auth_token.trim().is_empty()
+          && cfg.sync_passphrase.trim().chars().count() >= 4;
+        if !is_self_hosted_ready {
+          return;
+        }
+        let _ = mgr.self_hosted_sync_pull_events_internal(&app_handle).await;
+        let rt_status = mgr.self_hosted_rt.status();
+        if cfg.auto_sync_enabled && cfg.sync_realtime_enabled && !rt_status.connected && !rt_status.connecting {
+          mgr.self_hosted_rt.sync_with_config(Arc::clone(&mgr), app_handle, cfg);
+        }
+      });
+    }
+
     let prev = self.last_resume_pull_ms.load(Ordering::SeqCst);
     if now > prev && now - prev < cooldown_ms {
       return;
@@ -3895,6 +3927,7 @@ impl SessionManager {
     self: &Arc<Self>,
     app: &AppHandle,
   ) -> Result<usize, String> {
+    let _sync_guard = self.webdav_sync_lock.lock().await;
     let mut total_applied = 0usize;
     for _ in 0..20 {
       let (url, token, cursor) = {
@@ -4108,6 +4141,7 @@ impl SessionManager {
       locked.self_hosted_sync_status = self.self_hosted_rt.status();
       Self::snapshot_from_locked(&locked)
     };
+    crate::welfare::invalidate_all_welfare_caches().await;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -4332,6 +4366,7 @@ impl SessionManager {
         .sync_with_config(Arc::clone(self), app.clone(), cfg);
     }
 
+    crate::welfare::invalidate_all_welfare_caches().await;
     let snap = self.get_snapshot().await;
     self.emit_snapshot(app, &snap);
     Ok(snap)
@@ -4442,7 +4477,66 @@ impl SessionManager {
       locked.self_hosted_sync_status = self.self_hosted_rt.status();
       Self::snapshot_from_locked(&locked)
     };
+    crate::welfare::invalidate_all_welfare_caches().await;
     self.emit_snapshot(app, &snap);
     Ok(snap)
+  }
+
+  async fn resolve_optional_welfare_server_and_token(&self) -> (Option<String>, Option<String>) {
+    let locked = self.inner.lock().await;
+    let acct = &locked.store.cloud_account;
+    if acct.is_logged_in() {
+      return (
+        Some(acct.server_url.clone()),
+        Some(acct.access_token.clone()),
+      );
+    }
+    let w = &locked.store.settings.webdav;
+    if w.provider == CloudSyncProvider::SelfHosted && !w.url.trim().is_empty() {
+      let tok = (!w.auth_token.trim().is_empty()).then(|| w.auth_token.clone());
+      return (Some(w.url.clone()), tok);
+    }
+    (None, None)
+  }
+
+  pub async fn get_sponsors(&self, force: bool) -> crate::welfare::SponsorsPayload {
+    let (fallback_url, token) = self.resolve_optional_welfare_server_and_token().await;
+    crate::welfare::fetch_sponsors(fallback_url.as_deref(), token.as_deref(), force).await
+  }
+
+  pub async fn get_current_lottery(&self, force: bool) -> crate::welfare::LotteryCurrentPayload {
+    let (fallback_url, token) = self.resolve_optional_welfare_server_and_token().await;
+    crate::welfare::fetch_current_lottery(fallback_url.as_deref(), token.as_deref(), force).await
+  }
+
+  pub async fn get_my_wins(&self) -> crate::welfare::MyWinsPayload {
+    let (fallback_url, token) = self.resolve_optional_welfare_server_and_token().await;
+    crate::welfare::fetch_my_wins(fallback_url.as_deref(), token.as_deref()).await
+  }
+
+  pub async fn claim_lottery_win(
+    &self,
+    win_id: String,
+  ) -> Result<crate::welfare::LotteryWinItem, String> {
+    let (url, token, _) = self.resolve_logged_account_credentials().await?;
+    crate::welfare::claim_lottery_win(&url, &token, &win_id).await
+  }
+
+  pub async fn join_lottery(
+    &self,
+    round_id: Option<String>,
+  ) -> Result<crate::welfare::LotteryJoinResult, String> {
+    let (url, token, _) = self.resolve_logged_account_credentials().await?;
+    crate::welfare::join_lottery(&url, &token, round_id).await
+  }
+
+  pub async fn send_account_email_code(&self, email: String) -> Result<String, String> {
+    let (url, token, _) = self.resolve_logged_account_credentials().await?;
+    crate::welfare::send_account_email_code(&url, &token, &email).await
+  }
+
+  pub async fn bind_account_email(&self, email: String, code: String) -> Result<String, String> {
+    let (url, token, _) = self.resolve_logged_account_credentials().await?;
+    crate::welfare::bind_account_email(&url, &token, &email, &code).await
   }
 }

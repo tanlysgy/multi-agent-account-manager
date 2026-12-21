@@ -119,7 +119,11 @@ import type {
   CloudSyncTestResult,
   CloudAccountDevicesResponse,
   LanSyncShareInfo,
+  LotteryCurrentPayload,
+  LotteryJoinResult,
+  LotteryWinItem,
   ManagerSnapshot,
+  MyWinsPayload,
   NotificationClickTarget,
   PromptTemplate,
   LocalMcpStatus,
@@ -142,6 +146,8 @@ import type {
   SelfHostedDeviceInfo,
   SiteAdaptersSnapshot,
   SpecialThanksInfo,
+  SponsorItem,
+  SponsorsPayload,
   SubscriptionNode,
   SyncImportSummary,
   ThemeMode,
@@ -438,6 +444,7 @@ type ModalMode =
       relaySaving?: boolean;
       relayError?: string;
       relaySavedMsg?: string;
+      ipSponsorsOpen?: boolean;
     }
   | {
       kind: "group";
@@ -692,6 +699,28 @@ type ModalMode =
   | { kind: "update" }
   | { kind: "community"; loading: boolean; data: CommunityQrInfo | null; error?: string }
   | { kind: "thanks"; loading: boolean; data: SpecialThanksInfo | null; error?: string }
+  | {
+      kind: "sponsors";
+      category: string;
+      loading: boolean;
+      error?: string;
+    }
+  | {
+      kind: "welfare";
+      tab: "lottery" | "wins";
+      loading: boolean;
+      joining?: boolean;
+      refreshingPro?: boolean;
+      claimingWinId?: string;
+      revealedWinIds?: string[];
+      emailDraft: string;
+      emailCodeDraft: string;
+      emailSending?: boolean;
+      emailBinding?: boolean;
+      emailHint?: string;
+      message?: string;
+      error?: string;
+    }
   | { kind: "sponsor" }
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string }
   | {
@@ -2043,6 +2072,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
 ];
 
 const ICON_REFRESH = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>`;
+const ICON_COMPUTER_CONTROL = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>`;
 const ICON_EDIT = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
 const ICON_TRASH = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
 const ICON_USER_PLUS = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" y1="8" x2="19" y2="14"/><line x1="22" y1="11" x2="16" y2="11"/></svg>`;
@@ -2937,8 +2967,15 @@ function syncDesktopLeftPaneWidthToBackend(immediate = false): void {
     const stageRect = stageEl ? stageEl.getBoundingClientRect() : null;
     const vw = Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
     const vh = Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
+    if (document.visibilityState === "hidden" || vw < 200 || vh < 200) {
+      return;
+    }
+    if (stageRect && (stageRect.width < 40 || stageRect.height < 40)) {
+      return;
+    }
     const rawWidth = stageRect ? stageRect.left + 1 : getDesktopLeftPaneWidth();
-    const rawTop = headerEl ? headerEl.getBoundingClientRect().bottom : 52;
+    const headerBottom = headerEl ? headerEl.getBoundingClientRect().bottom : 52;
+    const rawTop = stageRect ? Math.max(headerBottom, stageRect.top + 1) : headerBottom;
     const rawRightInset = stageRect && vw > 0 ? vw - stageRect.right + 1 : 15;
     const rawBottomInset = stageRect && vh > 0 ? vh - stageRect.bottom + 1 : 15;
     const width = Number.isFinite(rawWidth) ? Math.max(0, rawWidth) : getDesktopLeftPaneWidth();
@@ -3466,6 +3503,24 @@ function computeDockNavAvailableHeight(selector = ".wx-left-rail.lg-dock-rail"):
 }
 
 let lastSyncedDesktopOverlayActive = false;
+let desktopOverlaySyncSeq = 0;
+
+function waitNextFramePainted(): Promise<void> {
+  return new Promise((resolve) => {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => resolve());
+    });
+  });
+}
+
+function computeDesktopOverlayShouldHide(): boolean {
+  return (
+    modal.kind !== "none" ||
+    hasActiveExtensionModal() ||
+    Boolean(findDesktopExtensionTab(desktopTab)?.hidesNativeWebview) ||
+    !isDesktopSplitLeftVisible()
+  );
+}
 
 function unreadKeyForExtensionTarget(target: ExtensionUnreadTarget): string {
   return target.kind === "group"
@@ -3584,18 +3639,33 @@ function buildDesktopExtensionContext(state: ManagerSnapshot): DesktopExtensionC
 
 function syncDesktopOverlayActive(): void {
   if (!snapshot || isMobilePlatform(snapshot.platform)) return;
-  const shouldHide =
-    modal.kind !== "none" ||
-    hasActiveExtensionModal() ||
-    Boolean(findDesktopExtensionTab(desktopTab)?.hidesNativeWebview) ||
-    !isDesktopSplitLeftVisible();
+  const shouldHide = computeDesktopOverlayShouldHide();
   if (lastSyncedDesktopOverlayActive === shouldHide) return;
   lastSyncedDesktopOverlayActive = shouldHide;
-  void invoke<ManagerSnapshot>("set_modal_active", { active: shouldHide })
-    .then((nextSnap) => {
-      acceptSnapshot(nextSnap);
-    })
-    .catch(() => {});
+  desktopOverlaySyncSeq += 1;
+  const seq = desktopOverlaySyncSeq;
+  if (shouldHide) {
+    if (snapshot) {
+      snapshot = { ...snapshot, modalActive: true };
+    }
+    void invoke<void>("set_modal_active", { active: true }).catch(() => {
+      if (seq === desktopOverlaySyncSeq) {
+        lastSyncedDesktopOverlayActive = false;
+      }
+    });
+  } else {
+    if (snapshot) {
+      snapshot = { ...snapshot, modalActive: false };
+    }
+    void waitNextFramePainted().then(() => {
+      if (seq !== desktopOverlaySyncSeq || computeDesktopOverlayShouldHide()) return;
+      return invoke<void>("set_modal_active", { active: false }).catch(() => {
+        if (seq === desktopOverlaySyncSeq) {
+          lastSyncedDesktopOverlayActive = true;
+        }
+      });
+    });
+  }
 }
 
 function canShowDesktopDrawer(): boolean {
@@ -3647,6 +3717,7 @@ const MODAL_INNER_SCROLL_SELECTORS = [
   ".note-preview-box",
   ".group-knowledge-body",
   ".settings-tab-body",
+  ".welfare-modal-scroll",
 ];
 
 function modalOverlayClass(): string {
@@ -4276,6 +4347,503 @@ async function openSpecialThanksModal(force = false): Promise<void> {
   }
 }
 
+const WELFARE_SEEN_LOTTERY_KEY = "maam_welfare_seen_lottery_v1";
+const seenSponsorImpressions = new Set<string>();
+
+let topbarRefreshing = false;
+
+const welfareState: {
+  loaded: boolean;
+  loading: boolean;
+  sponsors: SponsorsPayload | null;
+  lottery: LotteryCurrentPayload | null;
+  myWins: LotteryWinItem[];
+  unclaimedCount: number;
+} = {
+  loaded: false,
+  loading: false,
+  sponsors: null,
+  lottery: null,
+  myWins: [],
+  unclaimedCount: 0,
+};
+
+function trackSponsorImpressions(items: SponsorItem[], slot: "welfare" | "proxy_pool"): void {
+  const prefix = slot === "proxy_pool" ? "sp.pp.imp." : "sp.imp.";
+  for (const sp of items) {
+    if (!sp?.id) continue;
+    const key = `${prefix}${sp.id}`;
+    if (seenSponsorImpressions.has(key)) continue;
+    seenSponsorImpressions.add(key);
+    trackFeature(key);
+  }
+}
+
+function isSponsorInSlot(item: SponsorItem, slot: "welfare" | "proxy_pool"): boolean {
+  const pls = Array.isArray(item.placements) && item.placements.length > 0 ? item.placements : ["welfare"];
+  if (slot === "welfare") {
+    return pls.includes("welfare") || pls.includes("sponsor_page");
+  }
+  return pls.includes(slot);
+}
+
+function getActiveWelfareSponsors(): SponsorItem[] {
+  const sp = welfareState.sponsors;
+  if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
+  return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "welfare"));
+}
+
+function getActiveProxyPoolSponsors(): SponsorItem[] {
+  const sp = welfareState.sponsors;
+  if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
+  return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "proxy_pool"));
+}
+
+function getMyWinsList(): LotteryWinItem[] {
+  if (welfareState.myWins.length > 0) return welfareState.myWins;
+  const lt = welfareState.lottery;
+  if (!lt) return [];
+  if (Array.isArray(lt.myWins) && lt.myWins.length > 0) return lt.myWins;
+  return lt.myWin ? [lt.myWin] : [];
+}
+
+function getUnclaimedWinsCount(): number {
+  const list = getMyWinsList();
+  if (list.length > 0) {
+    return list.filter((w) => w.status === "issued").length;
+  }
+  return Math.max(0, welfareState.unclaimedCount || welfareState.lottery?.unclaimedCount || 0);
+}
+
+function hasActiveLotteryRound(): boolean {
+  return Boolean(welfareState.lottery?.round);
+}
+
+function hasTopbarWelfareEntry(): boolean {
+  return getActiveWelfareSponsors().length > 0 || hasActiveLotteryRound() || getUnclaimedWinsCount() > 0;
+}
+
+function getLotterySeenToken(lt: LotteryCurrentPayload | null): string {
+  if (!lt?.round) return "";
+  return `${lt.round.id}:${lt.round.status}`;
+}
+
+function isLotteryUnread(): boolean {
+  const lt = welfareState.lottery;
+  if (!lt?.round) return false;
+  const shouldNotify =
+    lt.round.status === "open" ||
+    (lt.round.status === "drawn" && (lt.joined || Boolean(lt.myWin)));
+  if (!shouldNotify) return false;
+  const tok = getLotterySeenToken(lt);
+  try {
+    return localStorage.getItem(WELFARE_SEEN_LOTTERY_KEY) !== tok;
+  } catch {
+    return false;
+  }
+}
+
+function markLotterySeen(): void {
+  const tok = getLotterySeenToken(welfareState.lottery);
+  if (!tok) return;
+  try {
+    localStorage.setItem(WELFARE_SEEN_LOTTERY_KEY, tok);
+  } catch {
+  }
+}
+
+function getSponsorsEntryDisplay(): { text: string; badge: string } | null {
+  const spItems = getActiveWelfareSponsors();
+  if (spItems.length === 0) return null;
+  const sp = welfareState.sponsors;
+  const rawText = (sp?.entryText || "").trim();
+  const forbidden =
+    !rawText ||
+    rawText === "福利" ||
+    rawText === "福利推荐" ||
+    rawText.includes("合作推荐") ||
+    rawText.includes("合作伙伴");
+  const text = forbidden ? t("赞助商") : rawText;
+  const badge = (sp?.entryBadge || "").trim() || (sp?.previewMode ? t("预览") : "");
+  return { text, badge };
+}
+
+function getWelfareEntryDisplay(): { text: string; badge: string; badgeKind: "live" | "win" | "accent" | "" } | null {
+  const hasRound = hasActiveLotteryRound();
+  const unclaimed = getUnclaimedWinsCount();
+  if (!hasRound && unclaimed <= 0) return null;
+
+  const lt = welfareState.lottery;
+  let badge = "";
+  let badgeKind: "live" | "win" | "accent" | "" = "";
+  if (unclaimed > 0) {
+    badge = unclaimed > 1 ? t("待领 {0}", unclaimed) : t("待领奖");
+    badgeKind = "win";
+  } else if (lt?.previewMode) {
+    badge = t("预览");
+    badgeKind = "accent";
+  } else if (lt?.round) {
+    if (lt.round.status === "open" && !lt.joined) {
+      badge = t("抽奖中");
+      badgeKind = "live";
+    } else if (lt.round.status === "drawn" && lt.joined && isLotteryUnread()) {
+      badge = t("已开奖");
+      badgeKind = "accent";
+    }
+  }
+
+  if (hasRound) {
+    return { text: t("福利活动"), badge, badgeKind };
+  }
+  return { text: t("我的奖品"), badge, badgeKind };
+}
+
+function formatWelfareDateTime(ms: number | null | undefined): string {
+  if (!ms || ms <= 0) return "";
+  try {
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  } catch {
+    return "";
+  }
+}
+
+let welfareRefreshSeq = 0;
+let welfareRefreshInFlight: Promise<void> | null = null;
+
+async function refreshWelfareData(force = false, silent = true): Promise<void> {
+  if (welfareRefreshInFlight && !force) {
+    return welfareRefreshInFlight;
+  }
+  const seq = ++welfareRefreshSeq;
+  welfareState.loading = true;
+  const prevTopbar = hasTopbarWelfareEntry();
+  const prevSponsorsKey = `${getActiveWelfareSponsors().length}|${welfareState.sponsors?.entryText ?? ""}|${welfareState.sponsors?.entryBadge ?? ""}`;
+  const prevPoolCount = getActiveProxyPoolSponsors().length;
+  const prevUnclaimed = getUnclaimedWinsCount();
+  const task = (async () => {
+    try {
+      const loggedInAtStart = Boolean(snapshot?.cloudAccount?.loggedIn);
+      const [sp, lt, winsRes] = await Promise.all([
+        invoke<SponsorsPayload>("get_sponsors", { force }).catch(() => null),
+        invoke<LotteryCurrentPayload>("get_current_lottery", { force }).catch(() => null),
+        loggedInAtStart
+          ? invoke<MyWinsPayload>("get_my_wins").catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (seq !== welfareRefreshSeq) return;
+      if (sp) welfareState.sponsors = sp;
+      if (lt) {
+        welfareState.lottery = lt;
+        if (!winsRes) {
+          welfareState.myWins = Array.isArray(lt.myWins) ? lt.myWins : lt.myWin ? [lt.myWin] : [];
+          welfareState.unclaimedCount =
+            typeof lt.unclaimedCount === "number"
+              ? lt.unclaimedCount
+              : welfareState.myWins.filter((w) => w.status === "issued").length;
+        }
+      }
+      if (winsRes && winsRes.loggedIn && snapshot?.cloudAccount?.loggedIn) {
+        welfareState.myWins = Array.isArray(winsRes.items) ? winsRes.items : [];
+        welfareState.unclaimedCount = winsRes.unclaimedCount;
+      } else if (!snapshot?.cloudAccount?.loggedIn) {
+        welfareState.myWins = [];
+        welfareState.unclaimedCount = 0;
+        if (welfareState.lottery) {
+          welfareState.lottery = {
+            ...welfareState.lottery,
+            loggedIn: false,
+            needEmailBind: false,
+            joined: false,
+            eligible: false,
+            myWin: null,
+            myWins: [],
+            unclaimedCount: 0,
+          };
+        }
+      }
+      welfareState.loaded = true;
+      const nextTopbar = hasTopbarWelfareEntry();
+      const nextSponsorsKey = `${getActiveWelfareSponsors().length}|${welfareState.sponsors?.entryText ?? ""}|${welfareState.sponsors?.entryBadge ?? ""}`;
+      const nextPoolCount = getActiveProxyPoolSponsors().length;
+      const nextUnclaimed = getUnclaimedWinsCount();
+      if (
+        !silent ||
+        nextTopbar !== prevTopbar ||
+        nextSponsorsKey !== prevSponsorsKey ||
+        nextPoolCount !== prevPoolCount ||
+        nextUnclaimed !== prevUnclaimed ||
+        modal.kind === "sponsors" ||
+        modal.kind === "welfare" ||
+        modal.kind === "proxy-pool" ||
+        modal.kind === "account"
+      ) {
+        rerenderPreservingScroll();
+      }
+    } finally {
+      if (seq === welfareRefreshSeq) {
+        welfareState.loading = false;
+        welfareRefreshInFlight = null;
+      }
+    }
+  })();
+  welfareRefreshInFlight = task;
+  return task;
+}
+
+async function openSponsorsModal(force = false): Promise<void> {
+  trackSponsorImpressions(getActiveWelfareSponsors(), "welfare");
+  await setModal({
+    kind: "sponsors",
+    category: "all",
+    loading: !welfareState.loaded || force,
+  });
+
+  if (!welfareState.loaded || force) {
+    await refreshWelfareData(force, false);
+    if (modal.kind === "sponsors") {
+      const nextHasSp = getActiveWelfareSponsors().length > 0;
+      if (!nextHasSp) {
+        await setModal({ kind: "none" });
+        return;
+      }
+      trackSponsorImpressions(getActiveWelfareSponsors(), "welfare");
+      modal.loading = false;
+      rerenderPreservingScroll();
+    }
+  }
+}
+
+async function openWelfareModal(preferredTab?: "lottery" | "wins", force = false): Promise<void> {
+  const hasRound = hasActiveLotteryRound();
+  const unclaimed = getUnclaimedWinsCount();
+  const forceWinsAllowed = preferredTab === "wins";
+
+  let tab: "lottery" | "wins" =
+    preferredTab ?? (unclaimed > 0 ? "wins" : hasRound ? "lottery" : "wins");
+  if (tab === "lottery" && !hasRound) tab = "wins";
+  if (tab === "lottery") markLotterySeen();
+
+  await setModal({
+    kind: "welfare",
+    tab,
+    loading: !welfareState.loaded || force,
+    revealedWinIds: [],
+    emailDraft: "",
+    emailCodeDraft: "",
+  });
+
+  if (!welfareState.loaded || force) {
+    await refreshWelfareData(force, false);
+    if (modal.kind === "welfare") {
+      const nextHasRound = hasActiveLotteryRound();
+      const nextHasWins = getMyWinsList().length > 0 || Boolean(snapshot?.cloudAccount?.loggedIn);
+      if (!nextHasRound && !nextHasWins && !forceWinsAllowed) {
+        await setModal({ kind: "none" });
+        return;
+      }
+      if (modal.tab === "lottery" && !nextHasRound) {
+        modal.tab = "wins";
+      }
+      if (modal.tab === "lottery") markLotterySeen();
+      modal.loading = false;
+      rerenderPreservingScroll();
+    }
+  }
+}
+
+function renderSponsorsTopbarChip(): string {
+  const entry = getSponsorsEntryDisplay();
+  if (!entry) return "";
+  const badgeHtml = entry.badge
+    ? `<span class="welfare-entry-badge accent">${escapeHtml(entry.badge)}</span>`
+    : "";
+  return `<button id="topbar-sponsors-btn" class="lg-topbar-chip sponsors-chip ${modal.kind === "sponsors" ? "active" : ""}" title="${escapeHtml(entry.text)}" type="button"><span>${escapeHtml(entry.text)}</span>${badgeHtml}</button>`;
+}
+
+function renderWelfareTopbarChip(): string {
+  const entry = getWelfareEntryDisplay();
+  if (!entry) return "";
+  const badgeHtml = entry.badge
+    ? `<span class="welfare-entry-badge ${entry.badgeKind}">${escapeHtml(entry.badge)}</span>`
+    : "";
+  return `<button id="topbar-welfare-btn" class="lg-topbar-chip welfare-chip ${modal.kind === "welfare" ? "active" : ""}" title="${escapeHtml(entry.text)}" type="button"><span>${escapeHtml(entry.text)}</span>${badgeHtml}</button>`;
+}
+
+function renderMobileWelfareEntry(): string {
+  const spEntry = getSponsorsEntryDisplay();
+  const wfEntry = getWelfareEntryDisplay();
+  const loggedIn = Boolean(snapshot?.cloudAccount?.loggedIn);
+  const myWins = getMyWinsList();
+  const unclaimed = getUnclaimedWinsCount();
+  if (!spEntry && !wfEntry && !loggedIn) return "";
+
+  const sections: string[] = [];
+
+  if (spEntry) {
+    const spBadgeHtml = spEntry.badge
+      ? `<span class="welfare-entry-badge accent">${escapeHtml(spEntry.badge)}</span>`
+      : "";
+    sections.push(`
+      <div class="me-section-title">${tHtml("赞助商")}</div>
+      <div class="me-section">
+        <button id="mobile-sponsors-btn" class="me-cell" type="button">
+          <span class="me-cell-icon">★</span>
+          <span class="me-cell-main">
+            <span class="me-cell-label">${escapeHtml(spEntry.text)}</span>
+            <span class="me-cell-sub">${tHtml("第三方赞助展示，与叠号无从属或担保关系")}</span>
+          </span>
+          ${spBadgeHtml}
+          <span class="me-cell-arrow">›</span>
+        </button>
+      </div>
+    `);
+  }
+
+  const welfareCells: string[] = [];
+  if (wfEntry) {
+    const sub =
+      unclaimed > 0
+        ? t("你有 {0} 份奖品待领取查看", unclaimed)
+        : t("免费报名参与，服务端随机开奖");
+    const badgeHtml = wfEntry.badge
+      ? `<span class="welfare-entry-badge ${wfEntry.badgeKind}">${escapeHtml(wfEntry.badge)}</span>`
+      : "";
+    welfareCells.push(`
+      <button id="mobile-welfare-btn" class="me-cell" type="button">
+        <span class="me-cell-icon">🎁</span>
+        <span class="me-cell-main">
+          <span class="me-cell-label">${escapeHtml(wfEntry.text)}</span>
+          <span class="me-cell-sub">${escapeHtml(sub)}</span>
+        </span>
+        ${badgeHtml}
+        <span class="me-cell-arrow">›</span>
+      </button>
+    `);
+  }
+  if (loggedIn && (!wfEntry || wfEntry.text !== t("我的奖品"))) {
+    const winsBadge =
+      unclaimed > 0
+        ? `<span class="welfare-entry-badge win">${tHtml("待领 {0}", unclaimed)}</span>`
+        : myWins.length > 0
+          ? `<span class="me-cell-value">${myWins.length}</span>`
+          : "";
+    welfareCells.push(`
+      <button id="mobile-my-wins-btn" class="me-cell" type="button">
+        <span class="me-cell-icon">🏆</span>
+        <span class="me-cell-main">
+          <span class="me-cell-label">${tHtml("我的奖品 / 领奖中心")}</span>
+          <span class="me-cell-sub">${unclaimed > 0 ? tHtml("有新发放的奖品可立即领取") : tHtml("查看 Pro 天数、住宅 IP 与账号奖品")}</span>
+        </span>
+        ${winsBadge}
+        <span class="me-cell-arrow">›</span>
+      </button>
+    `);
+  }
+  if (welfareCells.length > 0) {
+    sections.push(`
+      <div class="me-section-title">${tHtml("福利活动")}</div>
+      <div class="me-section">${welfareCells.join("")}</div>
+    `);
+  }
+  return sections.join("");
+}
+
+function renderSponsorCardsHtml(
+  items: SponsorItem[],
+  compact = false,
+  slot: "welfare" | "proxy_pool" = "welfare"
+): string {
+  if (items.length === 0) {
+    return `<div class="thanks-empty">${tHtml("暂无赞助信息")}</div>`;
+  }
+  return `
+    <div class="welfare-sponsor-list ${compact ? "is-compact" : ""}">
+      ${items
+        .map((sp) => {
+          const initial = Array.from((sp.name || "").trim())[0]?.toUpperCase() || "★";
+          const logoHtml = sp.logoUrl
+            ? `<img src="${escapeHtml(sp.logoUrl)}" alt="${escapeHtml(sp.name)}" class="welfare-sponsor-logo-img" draggable="false" />`
+            : `<span>${escapeHtml(initial)}</span>`;
+          const badgeTone = sp.badgeTone === "hot" || sp.badgeTone === "new" ? sp.badgeTone : "accent";
+          const badgeHtml = sp.badge
+            ? `<span class="welfare-sponsor-badge tone-${badgeTone}">${escapeHtml(sp.badge)}</span>`
+            : sp.featured && !compact
+              ? `<span class="welfare-sponsor-badge tone-hot">${tHtml("置顶赞助")}</span>`
+              : "";
+          const previewBadgeHtml =
+            sp.visibility === "admin_only"
+              ? `<span class="welfare-sponsor-badge tone-preview">${tHtml("仅管理员")}</span>`
+              : "";
+          const perksHtml =
+            sp.perks && sp.perks.length > 0
+              ? `<div class="welfare-perk-row">${sp.perks.map((p) => `<span class="welfare-perk-tag">${escapeHtml(p)}</span>`).join("")}</div>`
+              : "";
+          const couponHtml = sp.couponCode
+            ? `
+              <div class="welfare-coupon-box">
+                <span class="welfare-coupon-label">${tHtml("优惠码")}</span>
+                <code class="welfare-coupon-code">${escapeHtml(sp.couponCode)}</code>
+                ${sp.couponNote ? `<span class="welfare-coupon-note">${escapeHtml(sp.couponNote)}</span>` : ""}
+                <button class="mini-link-btn" data-sponsor-copy="${escapeHtml(sp.couponCode)}" data-sponsor-id="${escapeHtml(sp.id)}" type="button">${tHtml("复制")}</button>
+              </div>
+            `
+            : `<span class="modal-hint" style="margin:0">${escapeHtml(sp.couponNote || t("点击按钮前往第三方官网"))}</span>`;
+          return `
+            <div class="welfare-sponsor-card ${sp.featured && !compact ? "is-featured" : ""}">
+              <div class="welfare-sponsor-top">
+                <div class="welfare-sponsor-logo">${logoHtml}</div>
+                <div class="welfare-sponsor-info">
+                  <div class="welfare-sponsor-name-row">
+                    <span class="welfare-sponsor-name">${escapeHtml(sp.name)}</span>
+                    ${sp.category ? `<span class="welfare-sponsor-cat">${escapeHtml(sp.category)}</span>` : ""}
+                    ${badgeHtml}
+                    ${previewBadgeHtml}
+                  </div>
+                  ${sp.tagline ? `<div class="welfare-sponsor-tagline">${escapeHtml(sp.tagline)}</div>` : ""}
+                </div>
+              </div>
+              ${perksHtml}
+              <div class="welfare-sponsor-foot">
+                ${couponHtml}
+                <button class="btn primary mini-test-btn" data-sponsor-visit="${escapeHtml(sp.linkUrl)}" data-sponsor-id="${escapeHtml(sp.id)}" data-sponsor-slot="${slot}" data-sponsor-coupon="${escapeHtml(sp.couponCode || "")}" type="button">${escapeHtml(sp.ctaText || t("前往了解"))} ↗</button>
+              </div>
+            </div>
+          `;
+        })
+        .join("")}
+    </div>
+  `;
+}
+
+function renderProxyPoolIpSponsorControl(isOpen: boolean, disabled: boolean): string {
+  const items = getActiveProxyPoolSponsors();
+  if (items.length === 0) return "";
+  const hasCoupon = items.some((it) => Boolean(it.couponCode));
+  const label =
+    items.length === 1
+      ? t("住宅 IP · {0}", items[0].name.slice(0, 12))
+      : t("住宅 IP ({0})", items.length);
+  const badgeHtml = hasCoupon ? `<span class="welfare-entry-badge accent">${tHtml("赞助")}</span>` : "";
+  return `<button id="pool-ip-sponsor-btn" class="btn mini-test-btn pool-ip-sponsor-btn ${isOpen ? "active" : ""}" type="button" title="${tHtml("查看第三方住宅 IP 赞助信息")}" ${disabled ? "disabled" : ""}><span>${escapeHtml(label)}</span>${badgeHtml}</button>`;
+}
+
+function renderProxyPoolIpSponsorPanel(): string {
+  const items = getActiveProxyPoolSponsors();
+  if (items.length === 0) return "";
+  return `
+    <div class="pool-ip-sponsor-panel">
+      <div class="pool-ip-sponsor-head">
+        <span class="pool-ip-sponsor-title">${tHtml("第三方住宅 IP 赞助")} <span class="modal-hint" style="margin:0">(${items.length})</span></span>
+        <button id="pool-ip-sponsor-close-btn" class="mini-link-btn" type="button">${tHtml("收起")}</button>
+      </div>
+      ${renderSponsorCardsHtml(items, true, "proxy_pool")}
+    </div>
+  `;
+}
+
 function renderAppLogoSvg(className: string): string {
   return `<svg class="${className}" viewBox="0 0 512 512" aria-label="${tHtml("叠号")}" role="img"><rect x="20" y="20" width="472" height="472" rx="112" fill="#1556E8"/><rect x="127" y="130" width="302" height="210" rx="36" fill="#65DED0"/><rect x="83" y="172" width="302" height="210" rx="36" fill="#F7FAFF"/><circle cx="234" cy="247" r="33" fill="#1556E8"/><path d="M 167 333 C 167 308 190 290 220 290 H 248 C 278 290 301 308 301 333 Q 301 342 292 342 H 176 Q 167 342 167 333 Z" fill="#1556E8"/></svg>`;
 }
@@ -4497,7 +5065,7 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
                </button>`
             : ""
         }
-        <button id="community-btn" class="wx-rail-util-btn" title="${tHtml("加入 AI 交流群 · QQ 1134249277")}" type="button">
+        <button id="community-btn" class="wx-rail-util-btn" title="${tHtml("加入 AI 交流群 · QQ 1138663613")}" type="button">
           ${ICON_COMMUNITY}
         </button>
         <button id="sponsor-btn" class="wx-rail-util-btn" title="${tHtml("Token 赞助 · 支持项目持续维护")}" type="button">
@@ -4657,11 +5225,29 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
           <button class="lg-topbar-chip ${desktopTab === "notes" ? "active" : ""}" data-desktop-tab="notes" type="button">${tHtml("笔记本")}</button>
           ${extTabsHtml}
           <button id="topbar-thanks-btn" class="lg-topbar-chip thanks-chip ${modal.kind === "thanks" ? "active" : ""}" title="${tHtml("特别感谢 · 赞赏支持名单")}" type="button">♥ ${tHtml("特别感谢")}</button>
+          ${renderSponsorsTopbarChip()}
+          ${renderWelfareTopbarChip()}
           ${splitModeControlHtml}
         </div>
-        ${remoteCount > 0 ? `<span class="wx-stage-route-pill">💻 ${remoteCount}</span>` : ""}
       </div>
       <div class="glass-topbar-right">
+        ${(() => {
+          const cuEnabled = Boolean(state.settings.computerUse?.enabled);
+          if (!cuEnabled && remoteCount <= 0) return "";
+          const hostCount = remoteCount + (cuEnabled ? 1 : 0);
+          const tip = cuEnabled
+            ? remoteCount > 0
+              ? t("电脑控制已开启 · 共 {0} 台电脑在线（点击管理）", String(hostCount))
+              : t("电脑控制已开启（点击管理设置）")
+            : t("{0} 台远程电脑在线（点击管理）", String(remoteCount));
+          const activeClass = modal.kind === "brain" && modal.tab === "computer" ? "active" : "";
+          const badgeHtml =
+            hostCount > 1
+              ? `<span class="computer-control-count">${hostCount}</span>`
+              : `<span class="computer-control-dot" aria-hidden="true"></span>`;
+          return `<button id="topbar-computer-control-btn" class="glass-icon-pill computer-control-pill ${activeClass}" title="${escapeHtml(tip)}" type="button">${ICON_COMPUTER_CONTROL}${badgeHtml}</button>`;
+        })()}
+        <button id="topbar-refresh-btn" class="glass-icon-pill ${topbarRefreshing ? "spinning" : ""}" title="${tHtml("立即刷新云端配置（赞助商 / 福利活动 / 账号状态）")}" type="button" ${topbarRefreshing ? "disabled" : ""}>${ICON_REFRESH}</button>
         <button id="glass-cmd-palette-btn" class="glass-cmd-pill" title="${tHtml("打开快速命令与搜索")}" type="button">
           <span>${tHtml("命令")}</span>
           <span class="glass-cmd-kbd">${kbdText}</span>
@@ -7686,10 +8272,16 @@ function isModalCloseBlocked(m: ModalMode): boolean {
         m.fileImportBusy
     );
   }
+  if (m.kind === "welfare") {
+    return Boolean(
+      m.joining || m.claimingWinId || m.emailSending || m.emailBinding || m.refreshingPro
+    );
+  }
   return false;
 }
 
 let lastModalTriggerRect: DOMRect | null = null;
+let closingCurrentModal = false;
 if (typeof document !== "undefined") {
   document.addEventListener(
     "pointerdown",
@@ -7706,18 +8298,24 @@ if (typeof document !== "undefined") {
 }
 
 async function closeCurrentModal(): Promise<void> {
-  const prev = modalReturnStack.pop();
-  if (prev) {
-    await setModal(prev, { preserveReturnStack: true });
-    return;
-  }
-  if (snapshot && !isMobilePlatform(snapshot.platform)) {
-    const card = document.querySelector<HTMLElement>(".wx-desktop > .inline-modal .modal-card");
-    if (card) {
-      await animateModalMorphClose(card, lastModalTriggerRect);
+  if (closingCurrentModal) return;
+  closingCurrentModal = true;
+  try {
+    const prev = modalReturnStack.pop();
+    if (prev) {
+      await setModal(prev, { preserveReturnStack: true });
+      return;
     }
+    if (snapshot && !isMobilePlatform(snapshot.platform)) {
+      const card = document.querySelector<HTMLElement>(".wx-desktop > .inline-modal .modal-card");
+      if (card) {
+        await animateModalMorphClose(card, lastModalTriggerRect);
+      }
+    }
+    await setModal({ kind: "none" });
+  } finally {
+    closingCurrentModal = false;
   }
-  await setModal({ kind: "none" });
 }
 
 async function setModal(
@@ -7764,26 +8362,62 @@ async function setModal(
     modalCardScrollTop = 0;
     modalInnerScrollTops = {};
   }
-  const wasOverlay = wasActive;
-  const nextOverlay = isActive;
+  const isDesktopEnv = Boolean(snapshot && !isMobilePlatform(snapshot.platform));
   modal = next;
-  if (wasOverlay !== nextOverlay) {
-    lastSyncedDesktopOverlayActive = nextOverlay;
+  const targetOverlay = isDesktopEnv ? computeDesktopOverlayShouldHide() : isActive;
+  const overlayChanged = wasActive !== isActive || lastSyncedDesktopOverlayActive !== targetOverlay;
+
+  if (overlayChanged && targetOverlay) {
+    desktopOverlaySyncSeq += 1;
+    const seq = desktopOverlaySyncSeq;
+    lastSyncedDesktopOverlayActive = true;
     suppressStateChangedRenderDuringSetModal = true;
     try {
-      const nextSnap = await invoke<ManagerSnapshot>("set_modal_active", {
-        active: nextOverlay,
-      });
-      acceptSnapshot(nextSnap);
+      await invoke<void>("set_modal_active", { active: true });
+      if (snapshot) {
+        snapshot = { ...snapshot, modalActive: true };
+      }
     } catch (err) {
+      if (seq === desktopOverlaySyncSeq) {
+        lastSyncedDesktopOverlayActive = false;
+      }
       if (snapshot) {
         snapshot = { ...snapshot, notice: String(err) };
       }
     } finally {
       suppressStateChangedRenderDuringSetModal = false;
     }
+    render();
+  } else if (overlayChanged && !targetOverlay) {
+    desktopOverlaySyncSeq += 1;
+    const seq = desktopOverlaySyncSeq;
+    lastSyncedDesktopOverlayActive = false;
+    if (snapshot) {
+      snapshot = { ...snapshot, modalActive: false };
+    }
+    render();
+    if (isDesktopEnv) {
+      await waitNextFramePainted();
+      if (seq !== desktopOverlaySyncSeq || computeDesktopOverlayShouldHide()) {
+        return;
+      }
+    }
+    suppressStateChangedRenderDuringSetModal = true;
+    try {
+      await invoke<void>("set_modal_active", { active: false });
+    } catch (err) {
+      if (seq === desktopOverlaySyncSeq) {
+        lastSyncedDesktopOverlayActive = true;
+      }
+      if (snapshot) {
+        snapshot = { ...snapshot, notice: String(err) };
+      }
+    } finally {
+      suppressStateChangedRenderDuringSetModal = false;
+    }
+  } else {
+    render();
   }
-  render();
   if (next.kind === "add" || next.kind === "rename") {
     const input = document.querySelector<HTMLInputElement>("#modal-alias-input");
     if (input) {
@@ -8076,28 +8710,28 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const wechatQrSrc = info?.wechatQrDataUrl || "/community-wechat-qr.jpg";
     const qqQr2Src = info?.qr2DataUrl || "/community-qr-2.jpg";
     const wechatQr2Src = info?.wechatQr2DataUrl || "/community-wechat-qr-2.jpg";
-    const groupNumber = info?.wechatId || "1134249277";
-    const groupNumber2 = info?.qqGroup2 || "1130656944";
+    const groupNumber = info?.wechatId || "550964438";
+    const groupNumber2 = info?.qqGroup2 || "1138663613";
     const telegramUrl = info?.telegramUrl || "https://t.me/+MvesIGdQFGxiODk9";
     const qrBody = modal.loading
       ? `<div class="community-qr-placeholder"><div class="community-spinner"></div><span>${tHtml("正在获取最新交流群二维码…")}</span></div>`
       : `
         <div class="community-qr-grid">
           <div class="community-qr-item">
-            <div class="community-qr-label">${tHtml("QQ 交流 2群")}</div>
-            <div class="community-qr-frame"><img src="${escapeHtml(qqQr2Src)}" alt="${tHtml("QQ 交流 2群")}" class="community-qr-img" /></div>
+            <div class="community-qr-label">${tHtml("QQ 交流 3群")}</div>
+            <div class="community-qr-frame"><img src="${escapeHtml(qqQr2Src)}" alt="${tHtml("QQ 交流 3群")}" class="community-qr-img" /></div>
           </div>
           <div class="community-qr-item">
-            <div class="community-qr-label">${tHtml("微信交流 2群")}</div>
-            <div class="community-qr-frame"><img src="${escapeHtml(wechatQr2Src)}" alt="${tHtml("微信交流 2群")}" class="community-qr-img" /></div>
+            <div class="community-qr-label">${tHtml("微信交流 3群")}</div>
+            <div class="community-qr-frame"><img src="${escapeHtml(wechatQr2Src)}" alt="${tHtml("微信交流 3群")}" class="community-qr-img" /></div>
           </div>
           <div class="community-qr-item">
-            <div class="community-qr-label">${tHtml("QQ 交流 1群")}</div>
-            <div class="community-qr-frame"><img src="${escapeHtml(qqQrSrc)}" alt="${tHtml("QQ 交流 1群")}" class="community-qr-img" /></div>
+            <div class="community-qr-label">${tHtml("作者 QQ")}</div>
+            <div class="community-qr-frame"><img src="${escapeHtml(qqQrSrc)}" alt="${tHtml("作者 QQ")}" class="community-qr-img" /></div>
           </div>
           <div class="community-qr-item">
-            <div class="community-qr-label">${tHtml("微信交流 1群")}</div>
-            <div class="community-qr-frame"><img src="${escapeHtml(wechatQrSrc)}" alt="${tHtml("微信交流 1群")}" class="community-qr-img" /></div>
+            <div class="community-qr-label">${tHtml("作者微信")}</div>
+            <div class="community-qr-frame"><img src="${escapeHtml(wechatQrSrc)}" alt="${tHtml("作者微信")}" class="community-qr-img" /></div>
           </div>
         </div>
       `;
@@ -8108,12 +8742,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-title">${escapeHtml(t(info?.title || "加入「叠号」AI交流群"))}</div>
           <div class="modal-desc">${escapeHtml(t(info?.subtitle || "问题反馈 · 许愿新 AI 平台适配 · 交流多账号玩法"))}</div>
           <div class="community-qr-stage">${qrBody}</div>
-          <div class="community-tip-box">${escapeHtml(t(info?.groupTip || "1群已满可加2群：QQ 2群 1130656944 / 1群 1134249277，或扫码加入微信群 / Telegram 群组。"))}</div>
+          <div class="community-tip-box">${escapeHtml(t(info?.groupTip || "1/2群已满可加3群：QQ 3群 1138663613，或扫码加入微信 3群 / 添加作者 QQ 550964438 或个人微信。"))}</div>
           <div class="community-wechat-row">
-            <span>${tHtml("QQ 2群：")}<code>${escapeHtml(groupNumber2)}</code></span>
+            <span>${tHtml("QQ 3群：")}<code>${escapeHtml(groupNumber2)}</code></span>
             <button class="btn mini-test-btn" data-copy-wechat="${escapeHtml(groupNumber2)}" type="button">${tHtml("复制群号")}</button>
-            <span>${tHtml("QQ 1群：")}<code>${escapeHtml(groupNumber)}</code></span>
-            <button id="community-copy-wechat-btn" class="btn mini-test-btn" data-copy-wechat="${escapeHtml(groupNumber)}" type="button">${tHtml("复制群号")}</button>
+            <span>${tHtml("作者 QQ：")}<code>${escapeHtml(groupNumber)}</code></span>
+            <button id="community-copy-wechat-btn" class="btn mini-test-btn" data-copy-wechat="${escapeHtml(groupNumber)}" type="button">${tHtml("复制 QQ 号")}</button>
           </div>
           <div class="community-wechat-row">
             <span>${tHtml("Telegram 群组：")}</span>
@@ -8224,6 +8858,508 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
             <button id="thanks-open-sponsor-btn" class="btn" type="button">${tHtml("Token 赞助")}</button>
             <button id="thanks-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? t("刷新中...") : t("刷新名单")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "sponsors") {
+    const spPayload = welfareState.sponsors;
+    const spItems = getActiveWelfareSponsors();
+    const modalTitle = spPayload?.title || t("赞助商");
+    const modalSubtitle = (spPayload?.subtitle ?? "").trim();
+
+    let bodyHtml = "";
+    if (modal.loading) {
+      bodyHtml = `<div class="community-qr-placeholder"><div class="community-spinner"></div><span>${tHtml("正在加载赞助商信息…")}</span></div>`;
+    } else {
+      const categories = Array.from(
+        new Set(spItems.map((it) => it.category.trim()).filter(Boolean))
+      );
+      const selectedCat = categories.includes(modal.category) ? modal.category : "all";
+      const filtered = selectedCat === "all"
+        ? spItems
+        : spItems.filter((it) => it.category.trim() === selectedCat);
+      const catBarHtml =
+        categories.length > 1
+          ? `
+            <div class="welfare-cat-row">
+              <button class="welfare-cat-chip ${selectedCat === "all" ? "active" : ""}" data-sponsors-cat="all" type="button">${tHtml("全部")} (${spItems.length})</button>
+              ${categories
+                .map((cat) => `<button class="welfare-cat-chip ${selectedCat === cat ? "active" : ""}" data-sponsors-cat="${escapeHtml(cat)}" type="button">${escapeHtml(cat)}</button>`)
+                .join("")}
+            </div>
+          `
+          : "";
+      bodyHtml = `${catBarHtml}${renderSponsorCardsHtml(filtered, false, "welfare")}`;
+    }
+
+    const previewPillHtml = spPayload?.previewMode
+      ? `<span class="welfare-preview-pill">${tHtml("管理员预览")}</span>`
+      : "";
+
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card welfare-modal-card">
+          <div class="modal-title">${escapeHtml(modalTitle)}${previewPillHtml}</div>
+          ${modalSubtitle ? `<div class="modal-desc">${escapeHtml(modalSubtitle)}</div>` : ""}
+          ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
+          <div class="welfare-modal-scroll">${bodyHtml}</div>
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
+            <button id="sponsors-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? t("刷新中...") : t("刷新")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "welfare") {
+    const wfModal = modal;
+    const lt = welfareState.lottery;
+    const myWins = getMyWinsList();
+    const unclaimedCount = getUnclaimedWinsCount();
+    const hasRound = hasActiveLotteryRound();
+    const loggedIn = Boolean(state.cloudAccount?.loggedIn || lt?.loggedIn);
+    const hasWinsTab = myWins.length > 0 || modal.tab === "wins" || (loggedIn && hasRound);
+
+    const activeTab: "lottery" | "wins" =
+      modal.tab === "wins"
+        ? "wins"
+        : hasRound
+          ? "lottery"
+          : "wins";
+    const showTabs = hasRound && hasWinsTab;
+
+    const modalTitle =
+      activeTab === "lottery"
+        ? t("福利活动 · 社区抽奖")
+        : t("我的奖品 · 领奖中心");
+    const modalSubtitle =
+      activeTab === "lottery"
+        ? t("免费报名参与，服务端随机开奖，中奖奖品可在「我的奖品」长期查看")
+        : t("Pro 会员、住宅 IP、账号与兑换码中奖后统一在此领取查看");
+
+    const maskSecretValue = (raw: string, head = 6, tail = 4): string => {
+      const s = (raw || "").trim();
+      if (!s) return "";
+      if (s.length <= head + tail + 2) return "•".repeat(Math.max(6, s.length));
+      return `${s.slice(0, head)}••••••••${s.slice(-tail)}`;
+    };
+
+    const prizeKindLabel = (kind: string): string => {
+      if (kind === "pro_days") return t("Pro 会员");
+      if (kind === "proxy_node") return t("住宅 IP");
+      if (kind === "account") return t("账号");
+      if (kind === "redeem_code" || kind === "coupon") return t("兑换码");
+      return t("福利奖品");
+    };
+
+    const revealedSet = new Set(wfModal.revealedWinIds ?? []);
+
+    const renderWinCard = (w: LotteryWinItem, isCurrent: boolean) => {
+      const payload = (w.payload && typeof w.payload === "object" ? w.payload : {}) as NonNullable<LotteryWinItem["payload"]>;
+      const isPending = w.status === "pending";
+      const isIssued = w.status === "issued";
+      const isRevealed = revealedSet.has(w.id);
+      const claimingThis = wfModal.claimingWinId === w.id;
+      const statusLabel = isPending ? t("待发放") : isIssued ? t("待领取") : t("已领取");
+      const statusCls = isPending ? "warn" : isIssued ? "live" : "open";
+      const noteText = (w.adminNote || payload.note || "").trim();
+
+      let detailHtml = "";
+      if (isPending) {
+        detailHtml = `
+          <div class="welfare-win-pending-box">
+            <div class="modal-hint" style="margin:0">${tHtml("中奖记录已锁定，等待管理员发放奖品；发奖后重新登录即可在此一键领取查看。")}</div>
+            ${
+              w.rewardCode
+                ? `<div class="welfare-coupon-box" style="margin-top:6px">
+                     <span class="welfare-coupon-label">${tHtml("中奖核销码")}</span>
+                     <code class="welfare-coupon-code">${escapeHtml(w.rewardCode)}</code>
+                     <button class="mini-link-btn" data-welfare-copy="${escapeHtml(w.rewardCode)}" type="button">${tHtml("复制")}</button>
+                   </div>`
+                : ""
+            }
+          </div>
+        `;
+      } else if (isIssued) {
+        detailHtml = `
+          <div class="welfare-win-claim-banner">
+            <span class="modal-hint" style="margin:0">${tHtml("奖品已发放至你的账号，点击按钮立即领取并查看详情")}</span>
+            <button class="btn primary mini-test-btn" data-welfare-claim-win="${escapeHtml(w.id)}" type="button" ${claimingThis ? "disabled" : ""}>${claimingThis ? t("领取中...") : t("立即领取查看")}</button>
+          </div>
+        `;
+      } else if (w.prizeKind === "pro_days") {
+        const days = Number(payload.days) || Number(w.prizeValue) || 0;
+        const expText = payload.permanent
+          ? t("永久 Pro")
+          : payload.newExpiresAtMs
+            ? formatWelfareDateTime(payload.newExpiresAtMs)
+            : "";
+        detailHtml = `
+          <div class="welfare-win-detail-box">
+            <div class="welfare-win-kv-row">
+              <span class="welfare-win-k">${tHtml("已直充时长")}</span>
+              <span class="welfare-win-v"><strong>+${days || 0} ${tHtml("天")} Pro</strong>${expText ? ` · ${tHtml("当前到期：{0}", escapeHtml(expText))}` : ""}</span>
+            </div>
+            <div class="welfare-win-actions" style="margin-top:8px">
+              <button class="btn primary mini-test-btn" data-welfare-refresh-pro="1" type="button" ${wfModal.refreshingPro ? "disabled" : ""}>${wfModal.refreshingPro ? t("刷新中...") : t("立即刷新本机 Pro 权益")}</button>
+            </div>
+          </div>
+        `;
+      } else if (w.prizeKind === "proxy_node") {
+        const nodeUrl = (payload.url || w.rewardCode || "").trim();
+        const isSub = (payload.nodeType || payload.format || "subscription") !== "single";
+        const shownUrl = isRevealed ? nodeUrl : maskSecretValue(nodeUrl, 12, 6);
+        detailHtml = `
+          <div class="welfare-win-detail-box">
+            <div class="welfare-win-meta-tags">
+              <span class="welfare-perk-tag">${isSub ? tHtml("订阅链接") : tHtml("单节点 URI")}</span>
+              ${payload.region ? `<span class="welfare-perk-tag">${escapeHtml(payload.region)}</span>` : ""}
+              ${(payload.expireHint || payload.expireNote) ? `<span class="welfare-perk-tag">${escapeHtml(payload.expireHint || payload.expireNote || "")}</span>` : ""}
+            </div>
+            ${
+              nodeUrl
+                ? `
+                  <div class="welfare-secret-row">
+                    <code class="welfare-secret-val ${isRevealed ? "is-open" : ""}">${escapeHtml(shownUrl)}</code>
+                    <button class="mini-link-btn" data-welfare-toggle-reveal="${escapeHtml(w.id)}" type="button">${isRevealed ? tHtml("隐藏") : tHtml("显示")}</button>
+                    <button class="mini-link-btn" data-welfare-copy="${escapeHtml(nodeUrl)}" type="button">${tHtml("复制")}</button>
+                  </div>
+                  <div class="welfare-win-actions" style="margin-top:8px">
+                    <button class="btn primary mini-test-btn" data-welfare-import-proxy="${escapeHtml(w.id)}" type="button">${tHtml("一键导入代理池")}</button>
+                  </div>
+                `
+                : `<div class="modal-hint" style="margin:0">${tHtml("暂无节点内容，请联系管理员核对")}</div>`
+            }
+          </div>
+        `;
+      } else if (w.prizeKind === "account") {
+        const loginUrl = (payload.loginUrl || w.linkUrl || "").trim();
+        const passShown = payload.password
+          ? isRevealed
+            ? payload.password
+            : "••••••••••••"
+          : "";
+        detailHtml = `
+          <div class="welfare-win-detail-box">
+            ${
+              payload.platform
+                ? `<div class="welfare-win-meta-tags"><span class="welfare-perk-tag">${escapeHtml(payload.platform)}</span></div>`
+                : ""
+            }
+            ${
+              payload.username
+                ? `<div class="welfare-secret-row">
+                     <span class="welfare-win-k">${tHtml("账号")}</span>
+                     <code class="welfare-secret-val is-open">${escapeHtml(payload.username)}</code>
+                     <button class="mini-link-btn" data-welfare-copy="${escapeHtml(payload.username)}" type="button">${tHtml("复制")}</button>
+                   </div>`
+                : ""
+            }
+            ${
+              payload.password
+                ? `<div class="welfare-secret-row">
+                     <span class="welfare-win-k">${tHtml("密码")}</span>
+                     <code class="welfare-secret-val ${isRevealed ? "is-open" : ""}">${escapeHtml(passShown)}</code>
+                     <button class="mini-link-btn" data-welfare-toggle-reveal="${escapeHtml(w.id)}" type="button">${isRevealed ? tHtml("隐藏") : tHtml("显示")}</button>
+                     <button class="mini-link-btn" data-welfare-copy="${escapeHtml(payload.password)}" type="button">${tHtml("复制")}</button>
+                   </div>`
+                : ""
+            }
+            ${
+              payload.totp
+                ? `<div class="welfare-secret-row">
+                     <span class="welfare-win-k">2FA</span>
+                     <code class="welfare-secret-val ${isRevealed ? "is-open" : ""}">${escapeHtml(isRevealed ? payload.totp : maskSecretValue(payload.totp, 4, 4))}</code>
+                     ${!payload.password ? `<button class="mini-link-btn" data-welfare-toggle-reveal="${escapeHtml(w.id)}" type="button">${isRevealed ? tHtml("隐藏") : tHtml("显示")}</button>` : ""}
+                     <button class="mini-link-btn" data-welfare-copy="${escapeHtml(payload.totp)}" type="button">${tHtml("复制")}</button>
+                   </div>`
+                : ""
+            }
+            ${
+              payload.extra
+                ? `<div class="welfare-secret-row">
+                     <span class="welfare-win-k">${tHtml("附加")}</span>
+                     <code class="welfare-secret-val ${isRevealed ? "is-open" : ""}">${escapeHtml(isRevealed ? payload.extra : maskSecretValue(payload.extra, 6, 4))}</code>
+                     ${!payload.password && !payload.totp ? `<button class="mini-link-btn" data-welfare-toggle-reveal="${escapeHtml(w.id)}" type="button">${isRevealed ? tHtml("隐藏") : tHtml("显示")}</button>` : ""}
+                     <button class="mini-link-btn" data-welfare-copy="${escapeHtml(payload.extra)}" type="button">${tHtml("复制")}</button>
+                   </div>`
+                : ""
+            }
+            ${
+              loginUrl
+                ? `<div class="welfare-win-actions" style="margin-top:8px">
+                     <button class="btn mini-test-btn" data-welfare-open-link="${escapeHtml(loginUrl)}" type="button">${tHtml("前往登录页")} ↗</button>
+                   </div>`
+                : ""
+            }
+          </div>
+        `;
+      } else {
+        const codeText = (payload.code || w.rewardCode || w.prizeValue || "").trim();
+        const redeemUrl = (payload.redeemUrl || w.linkUrl || "").trim();
+        detailHtml = `
+          <div class="welfare-win-detail-box">
+            ${
+              codeText
+                ? `<div class="welfare-secret-row">
+                     <span class="welfare-win-k">${tHtml("兑换码")}</span>
+                     <code class="welfare-secret-val is-open">${escapeHtml(codeText)}</code>
+                     <button class="mini-link-btn" data-welfare-copy="${escapeHtml(codeText)}" type="button">${tHtml("复制")}</button>
+                   </div>`
+                : ""
+            }
+            ${
+              redeemUrl
+                ? `<div class="welfare-win-actions" style="margin-top:8px">
+                     <button class="btn mini-test-btn" data-welfare-open-link="${escapeHtml(redeemUrl)}" type="button">${tHtml("前往兑换")} ↗</button>
+                   </div>`
+                : ""
+            }
+          </div>
+        `;
+      }
+
+      return `
+        <div class="welfare-win-card ${isCurrent || isIssued ? "is-highlight" : ""}">
+          <div class="welfare-win-head">
+            <div class="welfare-win-title-wrap">
+              <span class="welfare-win-title">${isCurrent || isIssued ? "🎉 " : ""}${escapeHtml(w.prizeName)}</span>
+              <span class="welfare-sponsor-cat">${escapeHtml(prizeKindLabel(w.prizeKind))}</span>
+            </div>
+            <span class="welfare-status-tag ${statusCls}">${escapeHtml(statusLabel)}</span>
+          </div>
+          <div class="welfare-win-submeta">
+            ${w.roundTitle ? `<span>${escapeHtml(w.roundTitle)}</span>` : ""}
+            ${w.createdAtMs ? `<span>${escapeHtml(formatWelfareDateTime(w.createdAtMs))}</span>` : ""}
+          </div>
+          ${detailHtml}
+          ${noteText ? `<div class="welfare-win-note">${tHtml("备注：{0}", escapeHtml(noteText))}</div>` : ""}
+        </div>
+      `;
+    };
+
+    let bodyHtml = "";
+    if (modal.loading) {
+      bodyHtml = `<div class="community-qr-placeholder"><div class="community-spinner"></div><span>${tHtml("正在加载最新活动信息…")}</span></div>`;
+    } else if (activeTab === "wins") {
+      if (!loggedIn) {
+        bodyHtml = `
+          <div class="welfare-wins-empty">
+            <div class="welfare-wins-empty-title">${tHtml("登录后查看你的中奖与领奖记录")}</div>
+            <div class="modal-hint" style="margin:4px 0 12px">${tHtml("所有中奖的 Pro 天数、住宅 IP、账号与兑换码都会自动关联到你的叠号账号")}</div>
+            <button id="welfare-open-account-btn" class="btn primary mini-test-btn" type="button">${tHtml("前往登录账号")}</button>
+          </div>
+        `;
+      } else if (myWins.length === 0) {
+        bodyHtml = `
+          <div class="welfare-wins-empty">
+            <div class="welfare-wins-empty-title">${tHtml("暂无中奖记录")}</div>
+            <div class="modal-hint" style="margin:4px 0 12px">${hasRound ? tHtml("快去「福利抽奖」免费报名参与当前活动吧") : tHtml("当有新福利活动或管理员定向发奖时，会第一时间展示在这里")}</div>
+            ${hasRound ? `<button class="btn primary mini-test-btn" data-welfare-tab="lottery" type="button">${tHtml("去看看福利抽奖")}</button>` : ""}
+          </div>
+        `;
+      } else {
+        bodyHtml = `
+          <div class="welfare-wins-section">
+            ${myWins.map((w) => renderWinCard(w, Boolean(lt?.round && w.roundId === lt.round.id))).join("")}
+          </div>
+        `;
+      }
+    } else {
+      const round = lt?.round ?? null;
+      const statusMap: Record<string, { label: string; cls: string }> = {
+        open: { label: t("报名中"), cls: "open" },
+        upcoming: { label: t("即将开始"), cls: "warn" },
+        closed: { label: t("待开奖"), cls: "warn" },
+        drawn: { label: t("已开奖"), cls: "drawn" },
+      };
+
+      let roundHtml = "";
+      if (round) {
+        const st = statusMap[round.status] ?? { label: round.status, cls: "drawn" };
+        const startText = formatWelfareDateTime(round.startAtMs);
+        const drawText = formatWelfareDateTime(round.drawAtMs);
+        const drawnText = formatWelfareDateTime(round.drawnAtMs);
+        const prizesHtml =
+          round.prizes && round.prizes.length > 0
+            ? `
+              <div class="welfare-prize-grid">
+                ${round.prizes
+                  .map(
+                    (p) => `
+                      <div class="welfare-prize-item">
+                        <div class="welfare-prize-name">${escapeHtml(p.name)}</div>
+                        <div class="welfare-prize-sub">${escapeHtml(prizeKindLabel(p.kind))} · ${tHtml("{0} 份", p.count)}</div>
+                      </div>
+                    `
+                  )
+                  .join("")}
+              </div>
+            `
+            : "";
+
+        let actionHtml = "";
+        let emailBindHtml = "";
+        if (round.status === "open") {
+          if (!loggedIn) {
+            actionHtml = `
+              <div class="welfare-cta-row">
+                <span class="modal-hint" style="margin:0">${tHtml("登录叠号账号后即可免费报名")}</span>
+                <button id="welfare-open-account-btn" class="btn primary mini-test-btn" type="button">${tHtml("登录后报名")}</button>
+              </div>
+            `;
+          } else if (lt?.joined) {
+            actionHtml = `
+              <div class="welfare-cta-row">
+                <span class="welfare-ok-text">✓ ${tHtml("你已成功报名，等待开奖结果")}</span>
+                <button class="btn mini-test-btn" type="button" disabled>${tHtml("已报名")}</button>
+              </div>
+            `;
+          } else if (lt?.needEmailBind) {
+            actionHtml = `
+              <div class="welfare-cta-row">
+                <span class="welfare-warn-text">${escapeHtml(lt.ineligibleReason || t("请先完善个人信息（绑定并验证邮箱）后再参与抽奖"))}</span>
+                <button class="btn mini-test-btn" type="button" disabled>${tHtml("暂不可报名")}</button>
+              </div>
+            `;
+            emailBindHtml = `
+              <div class="welfare-email-box">
+                <div class="welfare-email-title">${tHtml("请先完善个人信息：绑定并验证邮箱后解锁抽奖")}</div>
+                <div class="sync-inline-row">
+                  <input id="welfare-email-input" class="modal-input" type="email" maxlength="120" placeholder="${tHtml("输入常用邮箱地址")}" value="${escapeHtml(modal.emailDraft)}" ${modal.emailSending || modal.emailBinding ? "disabled" : ""} />
+                  <button id="welfare-send-email-code-btn" class="btn mini-test-btn" type="button" ${modal.emailSending || modal.emailBinding ? "disabled" : ""}>${modal.emailSending ? t("发送中...") : t("发送验证码")}</button>
+                </div>
+                <div class="sync-inline-row">
+                  <input id="welfare-email-code-input" class="modal-input" maxlength="16" placeholder="${tHtml("输入邮件收到的 6 位验证码")}" value="${escapeHtml(modal.emailCodeDraft)}" ${modal.emailBinding ? "disabled" : ""} />
+                  <button id="welfare-bind-email-btn" class="btn primary mini-test-btn" type="button" ${modal.emailBinding ? "disabled" : ""}>${modal.emailBinding ? t("验证中...") : t("验证并绑定")}</button>
+                </div>
+                ${modal.emailHint ? `<div class="relay-proxy-status">${escapeHtml(modal.emailHint)}</div>` : ""}
+              </div>
+            `;
+          } else if (!lt?.eligible) {
+            actionHtml = `
+              <div class="welfare-cta-row">
+                <span class="welfare-warn-text">${escapeHtml(lt?.ineligibleReason || t("暂不满足本期参与条件"))}</span>
+                <button class="btn mini-test-btn" type="button" disabled>${tHtml("暂不可报名")}</button>
+              </div>
+            `;
+          } else {
+            actionHtml = `
+              <div class="welfare-cta-row">
+                <span class="modal-hint" style="margin:0">${tHtml("免费参与 · 每账号限报名 1 次")}</span>
+                <button id="welfare-join-lottery-btn" class="btn primary mini-test-btn" type="button" ${modal.joining ? "disabled" : ""}>${modal.joining ? t("报名中...") : t("立即免费报名")}</button>
+              </div>
+            `;
+          }
+        } else if (round.status === "upcoming") {
+          actionHtml = `
+            <div class="welfare-cta-row">
+              <span class="modal-hint" style="margin:0">${startText ? tHtml("开始时间：{0}", escapeHtml(startText)) : tHtml("活动即将开始")}</span>
+              <button class="btn mini-test-btn" type="button" disabled>${tHtml("未开始")}</button>
+            </div>
+          `;
+        } else if (round.status === "closed") {
+          actionHtml = `
+            <div class="welfare-cta-row">
+              <span class="modal-hint" style="margin:0">${lt?.joined ? tHtml("你已报名，正在等待开奖") : tHtml("本期报名已截止，等待开奖")}</span>
+              <button class="btn mini-test-btn" type="button" disabled>${tHtml("待开奖")}</button>
+            </div>
+          `;
+        } else {
+          actionHtml = `
+            <div class="welfare-cta-row">
+              <span class="modal-hint" style="margin:0">${lt?.myWin ? tHtml("恭喜你在本期中奖！") : tHtml("本期已开奖，下期开启后自动提醒")}</span>
+              ${lt?.myWin ? `<button class="btn primary mini-test-btn" data-welfare-tab="wins" type="button">${tHtml("前往领奖")}</button>` : `<button class="btn mini-test-btn" type="button" disabled>${tHtml("已开奖")}</button>`}
+            </div>
+          `;
+        }
+
+        const winnersHtml =
+          round.status === "drawn" && lt && lt.winners.length > 0
+            ? `
+              <div class="welfare-winners-box">
+                <div class="welfare-section-label">${tHtml("本期中奖公示")} (${lt.winners.length})</div>
+                <div class="welfare-winners-grid">
+                  ${lt.winners
+                    .map(
+                      (w) => `
+                        <div class="welfare-winner-row">
+                          <span class="welfare-winner-user">${escapeHtml(w.usernameMasked)}</span>
+                          <span class="welfare-winner-prize">${escapeHtml(w.prizeName)}</span>
+                        </div>
+                      `
+                    )
+                    .join("")}
+                </div>
+              </div>
+            `
+            : "";
+
+        roundHtml = `
+          <div class="welfare-lottery-card">
+            <div class="welfare-lottery-head">
+              <div class="welfare-lottery-title">${escapeHtml(round.title)}</div>
+              <span class="welfare-status-tag ${st.cls}">${escapeHtml(st.label)}</span>
+            </div>
+            ${round.description ? `<div class="welfare-sponsor-tagline">${escapeHtml(round.description)}</div>` : ""}
+            <div class="welfare-lottery-meta">
+              <span>${tHtml("已报名：{0} 人", round.entryCount)}</span>
+              ${drawText ? `<span>${tHtml("预计开奖：{0}", escapeHtml(drawText))}</span>` : ""}
+              ${drawnText ? `<span>${tHtml("开奖时间：{0}", escapeHtml(drawnText))}</span>` : ""}
+            </div>
+            ${prizesHtml}
+            ${actionHtml}
+            ${emailBindHtml}
+          </div>
+          ${lt?.myWin ? renderWinCard(lt.myWin, true) : ""}
+          ${winnersHtml}
+        `;
+      }
+
+      bodyHtml = `<div class="welfare-lottery-wrap">${roundHtml}</div>`;
+    }
+
+    const tabsHtml = showTabs
+      ? `
+        <div class="welfare-tabs" role="tablist">
+          ${
+            hasRound
+              ? `<button class="welfare-tab ${activeTab === "lottery" ? "active" : ""}" data-welfare-tab="lottery" type="button" role="tab" aria-selected="${activeTab === "lottery"}">
+                   <span>${tHtml("福利抽奖")}</span>
+                   ${lt?.round?.status === "open" && !lt.joined ? `<span class="welfare-entry-badge live">${tHtml("进行中")}</span>` : ""}
+                 </button>`
+              : ""
+          }
+          ${
+            hasWinsTab
+              ? `<button class="welfare-tab ${activeTab === "wins" ? "active" : ""}" data-welfare-tab="wins" type="button" role="tab" aria-selected="${activeTab === "wins"}">
+                   <span>${tHtml("我的奖品")}</span>
+                   ${unclaimedCount > 0 ? `<span class="welfare-entry-badge win">${unclaimedCount}</span>` : myWins.length > 0 ? `<span class="welfare-tab-count">${myWins.length}</span>` : ""}
+                 </button>`
+              : ""
+          }
+        </div>
+      `
+      : "";
+
+    const previewPillHtml = lt?.previewMode
+      ? `<span class="welfare-preview-pill">${tHtml("管理员预览")}</span>`
+      : "";
+
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card welfare-modal-card">
+          <div class="modal-title">${escapeHtml(modalTitle)}${previewPillHtml}</div>
+          ${modalSubtitle ? `<div class="modal-desc">${escapeHtml(modalSubtitle)}</div>` : ""}
+          ${tabsHtml}
+          ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
+          ${modal.message ? `<div class="relay-proxy-status">${escapeHtml(modal.message)}</div>` : ""}
+          <div class="welfare-modal-scroll">${bodyHtml}</div>
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
+            <button id="welfare-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? t("刷新中...") : t("刷新")}</button>
           </div>
         </div>
       </div>
@@ -9397,7 +10533,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   )
                   .join("")}
                 <div class="settings-nav-footer">
-                  <button id="settings-community-btn" class="settings-nav-link" type="button" title="${tHtml("QQ 群 1134249277 · 微信群 · Telegram 群")}">
+                  <button id="settings-community-btn" class="settings-nav-link" type="button" title="${tHtml("QQ 群 1138663613 · 微信群 · Telegram 群")}">
                     <span class="settings-nav-link-icon">${ICON_COMMUNITY}</span>
                     <span>${tHtml("AI 交流群")}</span>
                   </button>
@@ -9573,9 +10709,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                             ? `<div class="modal-hint">${
                                 state.settings.relayProxy?.enabled
                                   ? tHtml("当前已启用前置线路；开启后本机无需运行 Clash / 小火箭即可完成「前置线路 → 落地 IP」双层链式访问。")
-                                  : tHtml("尚未在「代理池」中启用全局前置线路；请先在右上角「代理池」设置并开启前置中转。")
+                                  : tHtml("尚未在「代理池」中启用全局前置线路；SOCKS5 模式将自动回退经系统代理连接落地 SOCKS5，也可在「代理池」配置专用前置。")
                               }</div>`
-                            : ""
+                            : /^\s*socks5h?:\/\//i.test(modal.proxyDraft || "")
+                              ? `<div class="modal-hint">${tHtml("SOCKS5 模式默认先经系统代理连接 SOCKS5 服务器，最终出口 IP 为 SOCKS5 配置；如需指定专用前置线路，可勾选上方前置中转。")}</div>`
+                              : ""
                         }
                       `
                       : ""
@@ -10953,7 +12091,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card proxy-pool-modal">
-          <div class="modal-title">${ppModal.createOnly ? tHtml("新建代理池") : tHtml("路由器代理池（多对多绑定）")}</div>
+          <div class="proxy-pool-modal-head">
+            <div class="modal-title">${ppModal.createOnly ? tHtml("新建代理池") : tHtml("路由器代理池（多对多绑定）")}</div>
+            <button id="proxy-pool-close-x-btn" class="ghost-icon-btn modal-close-x" type="button" aria-label="${tHtml("关闭")}" title="${tHtml("关闭")}" ${saving ? "disabled" : ""}>${ICON_WIN_CLOSE}</button>
+          </div>
           ${
             isDesktop
               ? `
@@ -11041,8 +12182,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     <button class="pool-source-tab ${activeTab === "sub" ? "active" : ""}" data-pool-source-tab="sub" type="button" role="tab" aria-selected="${activeTab === "sub"}" ${busyPool ? "disabled" : ""}>${tHtml("订阅节点")} <span>(${enabledSubCount})</span></button>
                     <button class="pool-source-tab ${activeTab === "manual" ? "active" : ""}" data-pool-source-tab="manual" type="button" role="tab" aria-selected="${activeTab === "manual"}" ${busyPool ? "disabled" : ""}>${tHtml("手动节点")} <span id="pool-manual-count">(${manualCount})</span></button>
                   </div>
-                  <button id="pool-test-btn" class="btn mini-test-btn" type="button" title="${escapeHtml(t("按「{0}」入口真实测速", testTargetShortName))}" ${busyPool ? "disabled" : ""}>${testing ? t("测速中...") : t("测速")}</button>
+                  <div class="pool-source-actions">
+                    ${renderProxyPoolIpSponsorControl(Boolean(ppModal.ipSponsorsOpen), busyPool)}
+                    <button id="pool-test-btn" class="btn mini-test-btn" type="button" title="${escapeHtml(t("按「{0}」入口真实测速", testTargetShortName))}" ${busyPool ? "disabled" : ""}>${testing ? t("测速中...") : t("测速")}</button>
+                  </div>
                 </div>
+                ${ppModal.ipSponsorsOpen ? renderProxyPoolIpSponsorPanel() : ""}
                 ${
                   activeTab === "sub"
                     ? `
@@ -11879,6 +13024,22 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               </div>
             </div>
             <button id="account-refresh-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${aModal.devicesBusy ? tHtml("刷新中") : tHtml("刷新")}</button>
+          </div>
+
+          <div class="account-panel-section account-wins-bar">
+            <div class="account-section-head" style="margin-bottom:0">
+              <span class="account-section-title">🏆 ${tHtml("我的奖品 / 领奖中心")}</span>
+              <div style="display:flex;align-items:center;gap:8px">
+                ${
+                  getUnclaimedWinsCount() > 0
+                    ? `<span class="welfare-entry-badge win">${tHtml("待领 {0}", getUnclaimedWinsCount())}</span>`
+                    : getMyWinsList().length > 0
+                      ? `<span class="account-section-meta">${tHtml("{0} 条记录", getMyWinsList().length)}</span>`
+                      : `<span class="account-section-meta">${tHtml("Pro / 节点 / 账号")}</span>`
+                }
+                <button id="account-open-my-wins-btn" class="mini-btn" type="button">${tHtml("查看奖品")}</button>
+              </div>
+            </div>
           </div>
 
           ${
@@ -12984,6 +14145,8 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
           }
         </div>
 
+        ${renderMobileWelfareEntry()}
+
         <div class="me-section-title">${tHtml("偏好与系统")}</div>
         <div class="me-section">
           <button id="settings-btn" class="me-cell" type="button">
@@ -13014,7 +14177,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-icon">${ICON_COMMUNITY}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("AI 交流群")}</span>
-              <span class="me-cell-sub">${tHtml("QQ 群 1134249277 · 微信群 · Telegram 群")}</span>
+              <span class="me-cell-sub">${tHtml("QQ 群 1138663613 · 微信群 · Telegram 群")}</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -15010,22 +16173,30 @@ function renderMarkdownBlocks(segment: string, memberAliases: string[]): string 
   return out.join("");
 }
 
-function renderMessageTextWithMentions(content: string, memberAliases: string[]): string {
-  const normalized = content.replace(/\r\n/g, "\n");
+function formatMessageTextForCopy(content: string): string {
+  return content
+    .replace(/\[\[muse_options\]\]\s*\n?/g, "")
+    .replace(/\n?\[\[\/muse_options\]\]/g, "")
+    .replace(/\[\[hatch_widget:[A-Za-z0-9._:-]*\]?\]?/g, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function renderMarkdownWithFences(text: string, memberAliases: string[]): string {
   const fenceRegex = /```([a-zA-Z0-9_.+-]*)[ \t]*\n([\s\S]*?)```/g;
   let out = "";
   let cursor = 0;
   let match: RegExpExecArray | null;
-  while ((match = fenceRegex.exec(normalized)) !== null) {
+  while ((match = fenceRegex.exec(text)) !== null) {
     if (match.index > cursor) {
-      out += renderMarkdownBlocks(normalized.slice(cursor, match.index), memberAliases);
+      out += renderMarkdownBlocks(text.slice(cursor, match.index), memberAliases);
     }
     const lang = match[1]?.trim() || "text";
     const code = match[2].replace(/\n$/, "");
     out += `<div class="md-code-block"><div class="md-code-head"><span class="md-code-lang">${escapeHtml(lang)}</span><button class="md-copy-code-btn" type="button">${tHtml("复制代码")}</button></div><pre class="md-pre"><code>${escapeHtml(code)}</code></pre></div>`;
     cursor = match.index + match[0].length;
   }
-  const tail = normalized.slice(cursor);
+  const tail = text.slice(cursor);
   const openMatch = /```([a-zA-Z0-9_.+-]*)[ \t]*\n([\s\S]*)$/.exec(tail);
   if (openMatch) {
     const before = tail.slice(0, openMatch.index);
@@ -15038,7 +16209,78 @@ function renderMessageTextWithMentions(content: string, memberAliases: string[])
   } else if (tail) {
     out += renderMarkdownBlocks(tail, memberAliases);
   }
-  return out || renderPlainTextWithMentions(content, memberAliases);
+  return out;
+}
+
+function renderPlainTextSegmentWithMuseOptions(segment: string, memberAliases: string[]): string {
+  const optBlockRegex = /\[\[muse_options\]\]\s*\n([\s\S]*?)\s*\[\[\/muse_options\]\]/g;
+  if (!optBlockRegex.test(segment)) {
+    return renderMarkdownBlocks(segment, memberAliases);
+  }
+  optBlockRegex.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = optBlockRegex.exec(segment)) !== null) {
+    if (match.index > cursor) {
+      out += renderMarkdownBlocks(segment.slice(cursor, match.index), memberAliases);
+    }
+    const opts = match[1]
+      .split("\n")
+      .map((line) => line.replace(/^\s*[-*•]\s*/, "").trim())
+      .filter(Boolean);
+    if (opts.length > 0) {
+      out += `<div class="muse-choice-list">${opts
+        .map(
+          (opt) =>
+            `<button class="muse-choice-btn" type="button" data-muse-choice-text="${escapeHtml(opt)}">${escapeHtml(opt)}</button>`
+        )
+        .join("")}</div>`;
+    }
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < segment.length) {
+    out += renderMarkdownBlocks(segment.slice(cursor), memberAliases);
+  }
+  return out;
+}
+
+function renderMessageTextWithMentions(content: string, memberAliases: string[]): string {
+  const normalized = content
+    .replace(/\r\n/g, "\n")
+    .replace(/\[\[hatch_widget:[A-Za-z0-9._:-]*\]?\]?/g, "");
+  if (!normalized.includes("[[muse_options]]")) {
+    const html = renderMarkdownWithFences(normalized, memberAliases);
+    return html || renderPlainTextWithMentions(normalized, memberAliases);
+  }
+  const fenceRe = /```([^\n`]*)\n([\s\S]*?)```/g;
+  let out = "";
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = fenceRe.exec(normalized)) !== null) {
+    if (match.index > cursor) {
+      out += renderPlainTextSegmentWithMuseOptions(normalized.slice(cursor, match.index), memberAliases);
+    }
+    const lang = match[1]?.trim() || "text";
+    const code = match[2];
+    out += `<div class="md-code-block"><div class="md-code-head"><span class="md-code-lang">${escapeHtml(lang)}</span><button class="md-copy-code-btn" type="button">${tHtml("复制代码")}</button></div><pre class="md-pre"><code>${escapeHtml(code)}</code></pre></div>`;
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < normalized.length) {
+    const tail = normalized.slice(cursor);
+    const openMatch = tail.match(/^([\s\S]*?)```([^\n`]*)\n([\s\S]*)$/);
+    if (openMatch) {
+      if (openMatch[1]) {
+        out += renderPlainTextSegmentWithMuseOptions(openMatch[1], memberAliases);
+      }
+      const lang = openMatch[2]?.trim() || "text";
+      const code = openMatch[3];
+      out += `<div class="md-code-block"><div class="md-code-head"><span class="md-code-lang">${escapeHtml(lang)}</span><button class="md-copy-code-btn" type="button">${tHtml("复制代码")}</button></div><pre class="md-pre"><code>${escapeHtml(code)}</code></pre></div>`;
+    } else {
+      out += renderPlainTextSegmentWithMuseOptions(tail, memberAliases);
+    }
+  }
+  return out || renderPlainTextWithMentions(normalized, memberAliases);
 }
 
 function formatReviewStageChain(labels: string[]): string {
@@ -16899,7 +18141,7 @@ function bindGroupMessageRegionEvents(
         : undefined;
       const msg = activeGroup?.messages.find((m) => m.id === mid);
       if (msg?.content) {
-        void copyTextWithFlash(msg.content, null);
+        void copyTextWithFlash(formatMessageTextForCopy(msg.content), null);
       }
     });
   });
@@ -16914,15 +18156,16 @@ function bindGroupMessageRegionEvents(
       if (!activeGroup || !msg?.content?.trim()) return;
       const senderName =
         msg.role === "user" ? t("我") : resolveGroupMessageSenderName(state, msg);
-      const firstLine = msg.content
-        .trim()
+      const cleanContent = formatMessageTextForCopy(msg.content);
+      if (!cleanContent) return;
+      const firstLine = cleanContent
         .split(/\r?\n/)[0]
         .replace(/^#+\s*/, "")
         .slice(0, 36);
       const saved = await callCommand("upsert_note", {
         id: null,
         title: firstLine || `${activeGroup.name} · ${senderName}`,
-        content: msg.content.trim(),
+        content: cleanContent,
         tags: [activeGroup.name],
         pinned: false,
         sourceLabel: `${activeGroup.name} · ${senderName}`,
@@ -18401,6 +19644,420 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void setModal({ kind: "sponsor" });
   });
 
+  document.querySelector("#topbar-computer-control-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    void openBrainModal("computer");
+  });
+
+  document.querySelector("#topbar-refresh-btn")?.addEventListener("click", async () => {
+    if (topbarRefreshing) return;
+    topbarRefreshing = true;
+    render();
+    try {
+      await Promise.all([
+        refreshWelfareData(true, false),
+        snapshot?.cloudAccount?.loggedIn
+          ? invoke<ManagerSnapshot>("account_refresh_profile")
+              .then((nextSnap) => {
+                acceptSnapshot(nextSnap);
+              })
+              .catch(() => {})
+          : Promise.resolve(),
+      ]);
+    } finally {
+      topbarRefreshing = false;
+      render();
+    }
+  });
+
+  document.querySelector("#topbar-sponsors-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "none") return;
+    trackFeature("sponsors.open");
+    void openSponsorsModal(false);
+  });
+
+  document.querySelector("#mobile-sponsors-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "none") return;
+    trackFeature("sponsors.open");
+    void openSponsorsModal(false);
+  });
+
+  document.querySelector("#topbar-welfare-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "none") return;
+    trackFeature("welfare.open");
+    void openWelfareModal(undefined, false);
+  });
+
+  document.querySelector("#mobile-welfare-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "none") return;
+    trackFeature("welfare.open");
+    void openWelfareModal(undefined, false);
+  });
+
+  document.querySelector("#mobile-my-wins-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "none") return;
+    trackFeature("welfare.wins_open");
+    void openWelfareModal("wins", true);
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-sponsor-copy]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      const target = ev.currentTarget as HTMLButtonElement;
+      const code = target.dataset.sponsorCopy ?? "";
+      const spId = target.dataset.sponsorId ?? "";
+      if (spId) trackFeature(`sp.cpy.${spId}`);
+      void copyTextWithFlash(code, target, t("已复制"));
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-sponsor-visit]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      const target = ev.currentTarget as HTMLButtonElement;
+      const url = target.dataset.sponsorVisit ?? "";
+      const spId = target.dataset.sponsorId ?? "";
+      const slot = target.dataset.sponsorSlot === "proxy_pool" ? "proxy_pool" : "welfare";
+      const coupon = target.dataset.sponsorCoupon ?? "";
+      if (!url) return;
+      if (spId) trackFeature(slot === "proxy_pool" ? `sp.pp.clk.${spId}` : `sp.clk.${spId}`);
+      if (coupon) {
+        void copyTextWithFlash(coupon, target, t("已复制码"));
+      }
+      await invoke("open_external_url", { url }).catch((err) => {
+        if (snapshot) {
+          snapshot.notice = t("打开链接失败：{0}", String(err));
+          rerenderPreservingScroll();
+        }
+      });
+    });
+  });
+
+  if (modal.kind === "sponsors") {
+    document.querySelectorAll<HTMLButtonElement>("[data-sponsors-cat]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (modal.kind !== "sponsors") return;
+        modal.category = btn.dataset.sponsorsCat || "all";
+        rerenderPreservingScroll();
+      });
+    });
+
+    document.querySelector("#sponsors-refresh-btn")?.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "sponsors" || cur.loading) return;
+      cur.loading = true;
+      rerenderPreservingScroll();
+      try {
+        await refreshWelfareData(true, false);
+        if (modal === cur) {
+          if (getActiveWelfareSponsors().length === 0) {
+            await setModal({ kind: "none" });
+            return;
+          }
+          trackSponsorImpressions(getActiveWelfareSponsors(), "welfare");
+        }
+      } finally {
+        if (modal === cur) {
+          cur.loading = false;
+          rerenderPreservingScroll();
+        }
+      }
+    });
+  }
+
+  if (modal.kind === "welfare") {
+    document.querySelectorAll<HTMLButtonElement>("[data-welfare-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (modal.kind !== "welfare") return;
+        const tab: "lottery" | "wins" = btn.dataset.welfareTab === "wins" ? "wins" : "lottery";
+        modal.tab = tab;
+        modal.error = undefined;
+        modal.message = undefined;
+        if (tab === "lottery") markLotterySeen();
+        rerenderPreservingScroll();
+      });
+    });
+
+    document.querySelector("#welfare-refresh-btn")?.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "welfare" || cur.loading) return;
+      cur.loading = true;
+      cur.error = undefined;
+      rerenderPreservingScroll();
+      try {
+        await refreshWelfareData(true, false);
+        if (modal === cur) {
+          const nextHasRound = hasActiveLotteryRound();
+          const nextHasWins = getMyWinsList().length > 0 || Boolean(snapshot?.cloudAccount?.loggedIn);
+          if (!nextHasRound && !nextHasWins && cur.tab !== "wins") {
+            await setModal({ kind: "none" });
+            return;
+          }
+          if (cur.tab === "lottery" && !nextHasRound) {
+            cur.tab = "wins";
+          }
+          if (cur.tab === "lottery") markLotterySeen();
+        }
+      } finally {
+        if (modal === cur) {
+          cur.loading = false;
+          rerenderPreservingScroll();
+        }
+      }
+    });
+
+    document.querySelector("#welfare-open-account-btn")?.addEventListener("click", () => {
+      void openAccountModal();
+    });
+
+    document.querySelector<HTMLInputElement>("#welfare-email-input")?.addEventListener("input", (ev) => {
+      if (modal.kind === "welfare") {
+        modal.emailDraft = (ev.currentTarget as HTMLInputElement).value;
+      }
+    });
+
+    document.querySelector<HTMLInputElement>("#welfare-email-code-input")?.addEventListener("input", (ev) => {
+      if (modal.kind === "welfare") {
+        modal.emailCodeDraft = (ev.currentTarget as HTMLInputElement).value;
+      }
+    });
+
+    document.querySelector("#welfare-send-email-code-btn")?.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "welfare" || cur.emailSending || cur.emailBinding) return;
+      const email = cur.emailDraft.trim();
+      if (!email) {
+        cur.error = t("请先输入邮箱地址");
+        rerenderPreservingScroll();
+        return;
+      }
+      cur.emailSending = true;
+      cur.error = undefined;
+      cur.emailHint = undefined;
+      rerenderPreservingScroll();
+      try {
+        const msg = await invoke<string>("send_account_email_code", { email });
+        if (modal === cur) {
+          cur.emailHint = msg || t("验证码已发送，请查收邮件");
+        }
+      } catch (err) {
+        if (modal === cur) {
+          cur.error = String(err);
+        }
+      } finally {
+        if (modal === cur) {
+          cur.emailSending = false;
+          rerenderPreservingScroll();
+        }
+      }
+    });
+
+    document.querySelector("#welfare-bind-email-btn")?.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "welfare" || cur.emailBinding) return;
+      const email = cur.emailDraft.trim();
+      const code = cur.emailCodeDraft.trim();
+      if (!email || !code) {
+        cur.error = t("请填写邮箱和验证码");
+        rerenderPreservingScroll();
+        return;
+      }
+      cur.emailBinding = true;
+      cur.error = undefined;
+      cur.emailHint = undefined;
+      rerenderPreservingScroll();
+      try {
+        const msg = await invoke<string>("bind_account_email", { email, code });
+        await refreshWelfareData(true, false);
+        if (modal === cur) {
+          cur.emailCodeDraft = "";
+          cur.message = msg || t("邮箱验证成功，现在可以参与报名");
+        }
+      } catch (err) {
+        if (modal === cur) {
+          cur.error = String(err);
+        }
+      } finally {
+        if (modal === cur) {
+          cur.emailBinding = false;
+          rerenderPreservingScroll();
+        }
+      }
+    });
+
+    document.querySelector("#welfare-join-lottery-btn")?.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "welfare" || cur.joining) return;
+      const roundId = welfareState.lottery?.round?.id ?? null;
+      cur.joining = true;
+      cur.error = undefined;
+      cur.message = undefined;
+      rerenderPreservingScroll();
+      try {
+        const res = await invoke<LotteryJoinResult>("join_lottery", { roundId });
+        trackFeature("lottery.join");
+        await refreshWelfareData(true, false);
+        if (modal === cur) {
+          cur.message = res.alreadyJoined ? t("你已报名本期抽奖") : t("报名成功，祝你好运！");
+        }
+      } catch (err) {
+        if (modal === cur) {
+          cur.error = String(err);
+        }
+      } finally {
+        if (modal === cur) {
+          cur.joining = false;
+          rerenderPreservingScroll();
+        }
+      }
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-welfare-copy]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        const target = ev.currentTarget as HTMLButtonElement;
+        const text = target.dataset.welfareCopy ?? "";
+        void copyTextWithFlash(text, target, t("已复制"));
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-welfare-open-link]").forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        const url = (ev.currentTarget as HTMLButtonElement).dataset.welfareOpenLink ?? "";
+        if (!url) return;
+        await invoke("open_external_url", { url }).catch((err) => {
+          if (modal.kind === "welfare") {
+            modal.error = t("打开链接失败：{0}", String(err));
+            rerenderPreservingScroll();
+          }
+        });
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-welfare-claim-win]").forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        const cur = modal;
+        if (cur.kind !== "welfare" || cur.claimingWinId) return;
+        const winId = (ev.currentTarget as HTMLButtonElement).dataset.welfareClaimWin ?? "";
+        if (!winId) return;
+        cur.claimingWinId = winId;
+        cur.error = undefined;
+        cur.message = undefined;
+        rerenderPreservingScroll();
+        try {
+          const updated = await invoke<LotteryWinItem>("claim_lottery_win", { winId });
+          trackFeature("lottery.claim");
+          const prevList = getMyWinsList();
+          const nextList = prevList.some((x) => x.id === updated.id)
+            ? prevList.map((x) => (x.id === updated.id ? updated : x))
+            : [updated, ...prevList];
+          welfareState.myWins = nextList;
+          welfareState.unclaimedCount = nextList.filter((x) => x.status === "issued").length;
+          if (welfareState.lottery) {
+            welfareState.lottery.myWins = nextList;
+            welfareState.lottery.unclaimedCount = welfareState.unclaimedCount;
+            if (welfareState.lottery.myWin?.id === updated.id) {
+              welfareState.lottery.myWin = updated;
+            }
+          }
+          if (modal === cur) {
+            const set = new Set(cur.revealedWinIds ?? []);
+            set.add(winId);
+            cur.revealedWinIds = Array.from(set);
+            cur.message =
+              updated.prizeKind === "pro_days"
+                ? t("已领取 Pro 会员奖品，可点击下方按钮刷新本机授权")
+                : t("领取成功，奖品详情已展开");
+          }
+        } catch (err) {
+          if (modal === cur) {
+            cur.error = String(err);
+          }
+        } finally {
+          if (modal === cur) {
+            cur.claimingWinId = undefined;
+            rerenderPreservingScroll();
+          }
+        }
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-welfare-toggle-reveal]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        if (modal.kind !== "welfare") return;
+        const winId = (ev.currentTarget as HTMLButtonElement).dataset.welfareToggleReveal ?? "";
+        if (!winId) return;
+        const set = new Set(modal.revealedWinIds ?? []);
+        if (set.has(winId)) set.delete(winId);
+        else set.add(winId);
+        modal.revealedWinIds = Array.from(set);
+        rerenderPreservingScroll();
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-welfare-import-proxy]").forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        const winId = (ev.currentTarget as HTMLButtonElement).dataset.welfareImportProxy ?? "";
+        const win = getMyWinsList().find((x) => x.id === winId);
+        if (!win) return;
+        const payload = (win.payload && typeof win.payload === "object" ? win.payload : {}) as NonNullable<LotteryWinItem["payload"]>;
+        const nodeUrl = (payload.url || win.rewardCode || "").trim();
+        if (!nodeUrl) return;
+        const isSub =
+          (payload.nodeType || payload.format || "subscription") !== "single" &&
+          /^https?:\/\//i.test(nodeUrl);
+        const relayCfg = snapshot?.settings.relayProxy;
+        const poolName = [payload.region, win.prizeName].filter(Boolean).join(" · ").slice(0, 36) || t("中奖代理池");
+        trackFeature("lottery.import_proxy");
+        await setModal({
+          kind: "proxy-pool",
+          poolId: null,
+          createOnly: true,
+          nameDraft: poolName,
+          proxiesDraft: isSub ? "" : nodeUrl,
+          timezoneDraft: "",
+          bypassTunDraft: true,
+          dynamicRotatingDraft: false,
+          selectedAccounts: [],
+          sourceTab: isSub ? "sub" : "manual",
+          subUrlDraft: isSub ? nodeUrl : "",
+          subFilterDraft: "",
+          subNodes: [],
+          relayEnabledDraft: Boolean(relayCfg?.enabled),
+          relayPoolIdDraft: relayCfg?.poolId ?? "",
+          relayNodeIdDraft: relayCfg?.nodeId ?? "",
+          relayManualUrlDraft: relayCfg?.manualUrl ?? "",
+          relayBypassTunDraft: relayCfg?.bypassTun ?? true,
+          relayEnableIpv6Draft: Boolean(relayCfg?.enableIpv6),
+        });
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-welfare-refresh-pro]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const cur = modal;
+        if (cur.kind !== "welfare" || cur.refreshingPro) return;
+        cur.refreshingPro = true;
+        cur.error = undefined;
+        cur.message = undefined;
+        rerenderPreservingScroll();
+        try {
+          acceptSnapshot(await invoke<ManagerSnapshot>("account_refresh_profile"));
+          await syncProLicenseStatus(true);
+          if (modal === cur) {
+            cur.message = t("已刷新云端 Pro 授权状态");
+          }
+        } catch (err) {
+          if (modal === cur) {
+            cur.error = String(err);
+          }
+        } finally {
+          if (modal === cur) {
+            cur.refreshingPro = false;
+            rerenderPreservingScroll();
+          }
+        }
+      });
+    });
+  }
+
   document.querySelectorAll<HTMLButtonElement>("[data-copy-wechat]").forEach((btn) => {
     btn.addEventListener("click", (ev) => {
       const target = ev.currentTarget as HTMLButtonElement;
@@ -18927,7 +20584,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         : undefined;
       const msg = activeGroup?.messages.find((m) => m.id === mid);
       if (msg?.content) {
-        void copyTextWithFlash(msg.content, null);
+        void copyTextWithFlash(formatMessageTextForCopy(msg.content), null);
       }
     });
   });
@@ -18942,15 +20599,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!activeGroup || !msg?.content?.trim()) return;
       const senderName =
         msg.role === "user" ? t("我") : resolveGroupMessageSenderName(state, msg);
-      const firstLine = msg.content
-        .trim()
+      const cleanContent = formatMessageTextForCopy(msg.content);
+      if (!cleanContent) return;
+      const firstLine = cleanContent
         .split(/\r?\n/)[0]
         .replace(/^#+\s*/, "")
         .slice(0, 36);
       const saved = await callCommand("upsert_note", {
         id: null,
         title: firstLine || `${activeGroup.name} · ${senderName}`,
-        content: msg.content.trim(),
+        content: cleanContent,
         tags: [activeGroup.name],
         pinned: false,
         sourceLabel: `${activeGroup.name} · ${senderName}`,
@@ -20246,6 +21904,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (opSeq !== accountAuthOpSeq) return;
         syncViewModeFromSnapshot(snapshot);
         await syncProLicenseStatus(true);
+        void refreshWelfareData(true, true);
         if (opSeq !== accountAuthOpSeq) return;
         if (modal === cur) {
           cur.password = "";
@@ -20331,6 +21990,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     document.querySelector("#account-auth-submit-btn")?.addEventListener("click", () => {
       void submitAccountAuth();
+    });
+
+    document.querySelector("#account-open-my-wins-btn")?.addEventListener("click", () => {
+      trackFeature("welfare.wins_open");
+      void openWelfareModal("wins", true);
     });
 
     document.querySelector("#account-refresh-btn")?.addEventListener("click", () => {
@@ -20450,6 +22114,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         snapshot = await invoke<ManagerSnapshot>("account_logout");
         syncViewModeFromSnapshot(snapshot);
         await syncProLicenseStatus(false);
+        void refreshWelfareData(true, true);
         if (modal === cur) {
           cur.devices = null;
           cur.password = "";
@@ -22081,6 +23746,22 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
+    document.querySelector("#pool-ip-sponsor-btn")?.addEventListener("click", () => {
+      if (modal.kind !== "proxy-pool") return;
+      modal.ipSponsorsOpen = !modal.ipSponsorsOpen;
+      if (modal.ipSponsorsOpen) {
+        trackFeature("sponsor.proxy_pool_open");
+        trackSponsorImpressions(getActiveProxyPoolSponsors(), "proxy_pool");
+      }
+      rerenderPreservingScroll();
+    });
+
+    document.querySelector("#pool-ip-sponsor-close-btn")?.addEventListener("click", () => {
+      if (modal.kind !== "proxy-pool") return;
+      modal.ipSponsorsOpen = false;
+      rerenderPreservingScroll();
+    });
+
     document.querySelector("#pool-test-btn")?.addEventListener("click", async () => {
       const cur = modal;
       if (cur.kind !== "proxy-pool" || cur.testing || cur.subFetching) return;
@@ -22394,7 +24075,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         );
         const msg = chat?.messages.find((m) => m.id === mid);
         if (msg?.content) {
-          void copyTextWithFlash(msg.content, btn);
+          void copyTextWithFlash(formatMessageTextForCopy(msg.content), btn);
         }
       });
     });
@@ -26125,6 +27806,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#modal-cancel-btn")?.addEventListener("click", handleCloseModalClick);
   document.querySelector("#settings-close-x-btn")?.addEventListener("click", handleCloseModalClick);
   document.querySelector("#sync-close-x-btn")?.addEventListener("click", handleCloseModalClick);
+  document.querySelector("#proxy-pool-close-x-btn")?.addEventListener("click", handleCloseModalClick);
 
   document.querySelector("#modal-confirm-btn")?.addEventListener("click", async () => {
     const currentModal = modal;
@@ -27391,6 +29073,7 @@ const INPUT_FORM_MODAL_KINDS: ReadonlySet<ModalMode["kind"]> = new Set([
   "proxy-pool",
   "group-knowledge",
   "note-editor",
+  "welfare",
 ]);
 
 function shouldDeferStateChangedWhileModalOpen(
@@ -27910,6 +29593,86 @@ async function bootstrap(): Promise<void> {
       if (liveSlot && snapshot && grp) liveSlot.innerHTML = renderGroupLiveStatusSlotHtml(snapshot, grp);
       return;
     }
+    const choiceBtn = target?.closest<HTMLButtonElement>(".muse-choice-btn");
+    if (choiceBtn) {
+      const choiceText = choiceBtn.dataset.museChoiceText?.trim() ?? "";
+      const scrollBox = choiceBtn.closest<HTMLElement>("[data-chat-scroll-key]");
+      const scrollKey = scrollBox?.dataset.chatScrollKey ?? "";
+      const allowedInCurrentModal =
+        modal.kind === "none" ||
+        (modal.kind === "cue-auth" && scrollKey.startsWith("direct:"));
+      if (!choiceText || !snapshot || !allowedInCurrentModal) return;
+      if (scrollKey.startsWith("group:")) {
+        if (groupSending) return;
+        const gid = scrollKey.slice("group:".length);
+        const activeGroup = snapshot.groupChats.find((g) => g.id === gid);
+        if (!activeGroup) return;
+        const msgId = choiceBtn.closest<HTMLElement>("[data-msg-id]")?.dataset.msgId ?? "";
+        const msg = msgId ? activeGroup.messages.find((m) => m.id === msgId) : undefined;
+        const sender = msg?.sender;
+        const senderInGroup = Boolean(
+          sender && activeGroup.members.some((m) => sameAccountKey(m, sender))
+        );
+        const targetMembers = sender && senderInGroup ? [sender] : null;
+        const content =
+          sender && senderInGroup
+            ? `@${resolveMemberMeta(snapshot, sender).alias} ${choiceText}`
+            : choiceText;
+        groupSending = true;
+        forceChatScrollBottomKeys.add(scrollKey);
+        render();
+        void (async () => {
+          try {
+            await callCommand("send_group_message", {
+              groupId: gid,
+              content,
+              targetMembers,
+              autoChannels: null,
+              replyToId: msg?.id ?? null,
+            });
+          } catch (err) {
+            if (snapshot) snapshot.notice = String(err);
+          } finally {
+            groupSending = false;
+            render();
+            restoreScrollPosition();
+          }
+        })();
+        return;
+      }
+      if (scrollKey.startsWith("direct:")) {
+        if (cueDirectSending) return;
+        const rest = scrollKey.slice("direct:".length);
+        const colonIdx = rest.indexOf(":");
+        if (colonIdx <= 0) return;
+        const providerId = rest.slice(0, colonIdx);
+        const uuid = rest.slice(colonIdx + 1);
+        if (!uuid) return;
+        cueDirectSending = true;
+        cueStageError = "";
+        forceChatScrollBottomKeys.add(scrollKey);
+        rerenderPreservingScroll();
+        void (async () => {
+          try {
+            acceptSnapshot(
+              await invoke<ManagerSnapshot>("send_direct_message", {
+                providerId,
+                uuid,
+                content: choiceText,
+              })
+            );
+            forceChatScrollBottomKeys.add(scrollKey);
+          } catch (err) {
+            cueStageError = String(err);
+          } finally {
+            cueDirectSending = false;
+            rerenderPreservingScroll();
+          }
+        })();
+        return;
+      }
+      return;
+    }
     const historyButton = target?.closest<HTMLButtonElement>("button[data-history-owner]");
     if (historyButton) {
       void loadHistory(historyButton);
@@ -27970,32 +29733,7 @@ async function bootstrap(): Promise<void> {
       }
     }
     if (modal.kind !== "none") {
-      if (
-        ev.key === "Escape" &&
-        !(modal.kind === "add" && modal.saving) &&
-        !(modal.kind === "rename" && modal.saving) &&
-        !(modal.kind === "group" && modal.saving) &&
-        !(modal.kind === "group-knowledge" && modal.saving) &&
-        !(modal.kind === "brain" && modal.saving) &&
-        !(modal.kind === "external-agents" && modal.saving) &&
-        !(modal.kind === "custom-provider" && modal.saving) &&
-        !(modal.kind === "prompt-templates" && modal.saving) &&
-        !(modal.kind === "note-editor" && modal.saving) &&
-        !(
-          modal.kind === "settings" &&
-          (modal.saving || modal.bridgeSaving || modal.imSaving)
-        ) &&
-        !(
-          modal.kind === "sync" &&
-          (modal.lanShareBusy ||
-            modal.lanPullBusy ||
-            modal.lanScanBusy ||
-            modal.webdavAutoSaving ||
-            modal.fileExportBusy ||
-            modal.fileImportBusy)
-        ) &&
-        !(modal.kind === "update" && updateState.installing)
-      ) {
+      if (ev.key === "Escape" && !isModalCloseBlocked(modal)) {
         ev.preventDefault();
         await closeCurrentModal();
       }
@@ -28237,14 +29975,31 @@ async function bootstrap(): Promise<void> {
   setTimeout(() => {
     void runCheckForUpdates(true);
   }, 3000);
+  let lastWelfareFocusRefreshAt = 0;
+  setTimeout(() => {
+    lastWelfareFocusRefreshAt = Date.now();
+    void refreshWelfareData(true, true);
+  }, 1500);
   window.setInterval(() => {
     void maybeAutoCheckForUpdates();
   }, 30 * 60 * 1000);
+  window.setInterval(() => {
+    lastWelfareFocusRefreshAt = Date.now();
+    void refreshWelfareData(false, true);
+  }, 5 * 60 * 1000);
   window.addEventListener("focus", () => {
     if (clearUnreadForActiveSelection(snapshot)) {
       rerenderPreservingScroll();
     }
+    if (snapshot && !isMobilePlatform(snapshot.platform)) {
+      lastSyncedDesktopLayoutKey = "";
+      syncDesktopLeftPaneWidthToBackend(false);
+    }
     void maybeAutoCheckForUpdates();
+    if (Date.now() - lastWelfareFocusRefreshAt > 60 * 1000) {
+      lastWelfareFocusRefreshAt = Date.now();
+      void refreshWelfareData(false, true);
+    }
   });
   window.addEventListener("blur", () => {
     hideQuotaHoverPopover();
@@ -28309,15 +30064,46 @@ async function bootstrap(): Promise<void> {
     hideQuotaHoverPopover();
   });
 
+  let lastSilentSyncPullAt = 0;
+  const triggerSilentSelfHostedPull = () => {
+    const webdav = snapshot?.settings?.webdav;
+    if (
+      !webdav ||
+      webdav.provider !== "self_hosted" ||
+      !webdav.url?.trim() ||
+      !webdav.authToken?.trim() ||
+      (webdav.syncPassphrase?.trim().length ?? 0) < 4
+    ) {
+      return;
+    }
+    const now = Date.now();
+    if (now - lastSilentSyncPullAt < 5000) return;
+    lastSilentSyncPullAt = now;
+    void invoke<ManagerSnapshot>("self_hosted_sync_pull_events_now")
+      .then((nextSnap) => {
+        if (nextSnap && isSnapshotNewerOrEqual(nextSnap)) {
+          acceptSnapshot(nextSnap);
+          rerenderPreservingScroll();
+        }
+      })
+      .catch(() => {});
+  };
+
   window.addEventListener("online", () => {
     void maybeAutoCheckForUpdates();
+    triggerSilentSelfHostedPull();
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
+      if (snapshot && !isMobilePlatform(snapshot.platform)) {
+        lastSyncedDesktopLayoutKey = "";
+        syncDesktopLeftPaneWidthToBackend(false);
+      }
       if (clearUnreadForActiveSelection(snapshot)) {
         rerenderPreservingScroll();
       }
       void maybeAutoCheckForUpdates();
+      triggerSilentSelfHostedPull();
     }
   });
   } catch (err) {

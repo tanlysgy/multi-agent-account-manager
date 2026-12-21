@@ -13,6 +13,9 @@
 
 [Features](#supported-services--key-features) · [Usage Guide](#core-usage-guide) · [Computer Use & MCP](#10-built-in-brain--localremote-computer-use) · [Screenshots](#screenshots) · [Download](#download--installation) · [Development](#local-development)
 
+<!-- SPONSORS:START -->
+<!-- SPONSORS:END -->
+
 ## Join the Community
 
 <p>
